@@ -13,7 +13,7 @@ use canonical_core::independence::split;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+// use std::time::Duration;
 use std::mem;
 use canonical_core::independence::collect_unassigned;
 
@@ -194,7 +194,7 @@ async fn reset(State(state): State<Arc<Mutex<AppState>>>) -> Json<serde_json::Va
     let mut state = lock(&state);
     state.undo = Vec::new();
     state.redo = Vec::new();
-    state.current = Prover::new(state._owned_decl.downgrade());
+    state.current = Prover::new(state._owned_decl.downgrade(), state.current.run.clone());
     Json(json!({}))
 }
 

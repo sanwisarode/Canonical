@@ -1,10 +1,25 @@
 use crate::core::*;
 use crate::memory::{S, W, WVec};
 use crate::stats::*;
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Set `RUN` to false to cancel terminate the ongoing problem.
-pub static RUN: AtomicBool = AtomicBool::new(true);
+/// A flag and the chain of flags enclosing it: a search runs while all of them are set.
+/// Clear `flag` to cancel the searches under it.
+pub struct Run {
+    pub flag: AtomicBool,
+    pub parent: Option<Arc<Run>>
+}
+
+impl Run {
+    pub fn new(parent: Option<Arc<Run>>) -> Arc<Run> {
+        Arc::new(Run { flag: AtomicBool::new(true), parent })
+    }
+
+    pub fn get(&self) -> bool {
+        self.flag.load(Ordering::Relaxed) && self.parent.as_ref().is_none_or(|run| run.get())
+    }
+}
 
 /// Generic flag for A/B testing: gate the experimental behavior on this, and the
 /// harness in canonical-compat will run with it off (A) and on (B).

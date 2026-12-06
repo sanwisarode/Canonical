@@ -1,6 +1,5 @@
 use crate::core::*;
 use crate::memory::*;
-use crate::search::*;
 use std::sync::{Arc, atomic::{AtomicU32, Ordering}};
 use arc_swap::ArcSwap;
 use rustc_hash::FxHashMap as HashMap;
@@ -222,7 +221,6 @@ impl AssignmentStats {
 /// Reset all statistics information.
 pub fn reset() {
     // If we are not careful to only keep one instance of Canonical running, the following line may hang.
-    RUN.store(true, Ordering::Release);
     STEP_COUNT.store(0, Ordering::Release);
     META_CONTROL.take_tls();
     META_CONTROL.take_acc(HashMap::default());

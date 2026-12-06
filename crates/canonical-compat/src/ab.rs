@@ -1,8 +1,8 @@
 use crate::ir::IRDecl;
 use std::fs::File;
 use std::io::BufReader;
-use canonical_core::core::*;
-use canonical_core::memory::S;
+// use canonical_core::core::*;
+// use canonical_core::memory::S;
 use canonical_core::prover::Prover;
 use canonical_core::search::*;
 use canonical_core::stats::{LIMIT, STEP_COUNT};
@@ -10,7 +10,11 @@ use std::fs;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Clear `RUN.flag` to cancel the ongoing search.
+static RUN: LazyLock<Arc<Run>> = LazyLock::new(|| Run::new(None));
 
 /// The step limit shared by both runs of each example.
 const STEP_LIMIT: u32 = 10_000_000;
@@ -41,12 +45,9 @@ pub fn ab_test<F: Fn(bool)>(n: usize, seed: Option<u64>, configure: F) {
             let (decl, _) = problem.to_problem();
             [false, true].map(|enabled| {
                 configure(enabled);
-                let mut prover = Prover::new(decl.downgrade());
+                let mut prover = Prover::new(decl.downgrade(), RUN.clone());
                 let solved = AtomicBool::new(false);
-                let steps = prover.prove(&|_| {
-                    solved.store(true, Ordering::Relaxed);
-                    RUN.store(false, Ordering::Relaxed);
-                }, false).0.steps;
+                let steps = prover.prove(&|_| solved.store(true, Ordering::Relaxed), false).0.steps;
                 (steps, solved.into_inner())
             })
         }));
@@ -104,10 +105,10 @@ fn watchdog() {
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let count = STEP_COUNT.load(Ordering::Relaxed);
-            stalled = if count == prev && RUN.load(Ordering::Relaxed) { stalled + 1 } else { 0 };
+            stalled = if count == prev && RUN.flag.load(Ordering::Relaxed) { stalled + 1 } else { 0 };
             if stalled >= 2 {
                 eprintln!("watchdog: search stalled, cancelling");
-                RUN.store(false, Ordering::Relaxed);
+                RUN.flag.store(false, Ordering::Relaxed);
             }
             prev = count;
         }
