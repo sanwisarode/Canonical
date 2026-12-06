@@ -5,7 +5,6 @@ use crate::stats::*;
 use rayon::prelude::*;
 use std::sync::atomic::{Ordering, AtomicUsize, AtomicBool};
 use std::sync::Arc;
-use std::collections::HashMap;
 // use std::time::{Duration, Instant};
 use crate::independence::{split, Component};
 
@@ -39,17 +38,6 @@ pub struct Prover {
 impl Frame {
     fn new(component: Component, parent: Option<W<Frame>>) -> Self {
         Frame { total_weight: 0.0, component, fuel: 0.0, extra_entropy: 0.0, parent, domain: Vec::new(), stats: SearchInfo::new_frame(), children: None, unknown: false }
-    }
-
-    fn contains(&self, meta: &W<Meta>) -> bool {
-        self.component.next.meta == *meta || self.component.unassigned.contains(meta)
-    }
-
-    fn select(&mut self, meta: W<Meta>) {
-        if self.component.next.meta == meta { return; }
-        let i = self.component.unassigned.iter().position(|m| *m == meta).unwrap();
-        self.component.unassigned[i] = self.component.next.meta.clone();
-        self.component.next = MetaInfo::new(meta);
     }
 
     fn initialize(&mut self, fuel: f64, extra_entropy: f64) {
@@ -101,7 +89,7 @@ impl Prover {
         let meta = S::new(Meta::new(ty));
 
         let frame = S::new(Frame::new(Component {
-            unassigned: Vec::new(), next: MetaInfo::new(meta.downgrade()), meta_entropy: 0.0,
+            unassigned: vec![meta.downgrade()], next: MetaInfo::new(meta.downgrade()), meta_entropy: 0.0,
         }, None));
 
         Prover {
@@ -113,9 +101,9 @@ impl Prover {
 
     fn assign(&mut self, mut frame: W<Frame>, element: (Assignment, Vec<Box<dyn Constraint>>, AssignmentInfo)) -> Vec<S<Frame>> {
         let (assn, constraints, info) = element;
-        let args: Vec<W<Meta>> = assn.args.iter().map(|x| x.downgrade()).collect();
         let mut unassigned = frame.borrow().component.unassigned.clone();
-        unassigned.extend(args);
+        unassigned.retain(|m| *m != frame.borrow().component.next.meta);
+        unassigned.extend(assn.args.iter().map(|x| x.downgrade()));
         let fuel =  frame.borrow().fuel * (info.weight() / frame.borrow().total_weight);
         let extra_entropy =  frame.borrow().extra_entropy;
         frame.borrow_mut().component.next.meta.borrow_mut().assign(assn, constraints);
@@ -136,9 +124,9 @@ impl Prover {
 
     /// Apply a user choice while keeping the frame tree consistent.
     pub fn refine(&mut self, meta: W<Meta>, head: DeBruijnIndex) -> bool {
-        let Some(i) = self.frames.iter().position(|f| f.borrow().contains(&meta)) else { return false; };
+        let Some(i) = self.frames.iter().position(|f| f.borrow().component.unassigned.contains(&meta)) else { return false; };
         let mut frame = self.frames[i].clone();
-        frame.borrow_mut().select(meta);
+        frame.borrow_mut().component.next = MetaInfo::new(meta);
         frame.borrow_mut().initialize(1e4, 0.0);
         let Some(j) = frame.borrow().domain.iter().position(|e| e.0.head.0.0 == head.0.0 && e.0.head.1 == head.1) else { return false; };
         let element = frame.borrow_mut().domain.remove(j);
@@ -156,12 +144,12 @@ impl Prover {
     pub fn complete(&mut self, next_root: W<Meta>) -> bool {
         if next_root.borrow().assignment.is_some() { return true }
 
-        let Some(idx) = self.frames.iter().position(|f| f.borrow().contains(&next_root)) else { return false };
-        let orig = self.frames[idx].clone();
-        orig.clone().borrow_mut().select(next_root.clone());
-        orig.clone().borrow_mut().initialize(1e4, 0.0);
+        let Some(idx) = self.frames.iter().position(|f| f.borrow().component.unassigned.contains(&next_root)) else { return false };
+        let mut orig = self.frames[idx].clone();
+        orig.borrow_mut().component.next = MetaInfo::new(next_root.clone());
+        orig.borrow_mut().initialize(1e4, 0.0);
 
-        let component = Component { unassigned: Vec::new(), next: MetaInfo::new(next_root.clone()), meta_entropy: 0.0 };
+        let component = Component { unassigned: vec![next_root.clone()], next: MetaInfo::new(next_root.clone()), meta_entropy: 0.0 };
         let frame = S::new(Frame::new(component, None));
         let w = frame.downgrade();
         let saved_frame = std::mem::replace(&mut self.frame, frame);
@@ -181,7 +169,8 @@ impl Prover {
         let solved = solved.into_inner();
 
         if solved {
-            let siblings = orig.borrow().component.unassigned.clone();
+            let mut siblings = orig.borrow().component.unassigned.clone();
+            siblings.retain(|m| *m != next_root);
             let fuel = orig.borrow().fuel;
             let extra = orig.borrow().extra_entropy;
             let components = split(&siblings);
@@ -388,45 +377,34 @@ unsafe impl Sync for Prover {}
 
 
 impl Prover {
-    fn replay(&mut self, mut new_frame: W<Frame>, orig_frame: W<Frame>, map: &mut HashMap<W<Meta>, W<Meta>>) {
+    fn replay(&mut self, mut new_frame: W<Frame>, orig_frame: W<Frame>) {
         if orig_frame.borrow().parent.is_none() { new_frame.borrow_mut().parent = None; }
-        new_frame.borrow_mut().select(map[&orig_frame.borrow().component.next.meta].clone());
+        // Components list their metavariables in the same order in both trees.
+        let orig_meta = orig_frame.borrow().component.next.meta.clone();
+        let i = orig_frame.borrow().component.unassigned.iter().position(|m| *m == orig_meta).unwrap();
+        let meta = new_frame.borrow().component.unassigned[i].clone();
+        new_frame.borrow_mut().component.next = MetaInfo::new(meta.clone());
         new_frame.borrow_mut().initialize(orig_frame.borrow().fuel, orig_frame.borrow().extra_entropy);
         new_frame.borrow_mut().total_weight = orig_frame.borrow().total_weight;
 
-        // An unassigned frame (children == None) is a frontier leaf: nothing to
-        // replay. Its fresh domain was computed above.
-        if orig_frame.borrow().children.is_none() {
+        // An unassigned frame is a frontier leaf: nothing to replay.
+        let Some(orig_children) = &orig_frame.borrow().children else {
             self.frames.push(new_frame);
             return
-        }
+        };
 
         // Reconstruct the element this frame assigned, on the fresh metavariable.
-        let db: DeBruijnIndex = orig_frame.borrow().component.next.meta
-            .borrow().assignment.as_ref().unwrap().head.clone();
-        let meta = new_frame.borrow().component.next.meta.clone();
+        let db: DeBruijnIndex = orig_meta.borrow().assignment.as_ref().unwrap().head.clone();
         let linked = meta.borrow().gamma.sub_es(db.0).linked.unwrap();
-        let element = test(db, linked, meta.clone()).unwrap().unwrap();
-        for (old, new) in orig_frame.borrow().component.next.meta.borrow().assignment.as_ref().unwrap().args.iter().zip(&element.0.args) {
-            map.insert(old.downgrade(), new.downgrade());
-        }
+        let element = test(db, linked, meta).unwrap().unwrap();
 
-        // Replay the assignment: creates the fresh child frames (with fresh child
-        // metas as the assignment's args) and wires their parent pointers to new_frame
+        // Replay the assignment: `split` yields the child frames in the original order.
         let children = self.assign(new_frame.clone(), element);
-        new_frame.borrow_mut().children = Some(children);
-        
-        self.size += 1;
-
-        // Match child components by metavariable; user selections can change their order.
-        let n = orig_frame.borrow().children.as_ref().unwrap().len();
-        for i in 0..n {
-            let orig_child = orig_frame.borrow().children.as_ref().unwrap()[i].downgrade();
-            let selected = &map[&orig_child.borrow().component.next.meta];
-            let new_child = new_frame.borrow().children.as_ref().unwrap().iter()
-                .find(|f| f.borrow().contains(selected)).unwrap().downgrade();
-            self.replay(new_child, orig_child, map);
+        for (child, orig_child) in children.iter().zip(orig_children) {
+            self.replay(child.downgrade(), orig_child.downgrade());
         }
+        new_frame.borrow_mut().children = Some(children);
+        self.size += 1;
     }
 }
 
@@ -434,10 +412,9 @@ impl Clone for Prover {
     fn clone(&self) -> Self {
         let mut prover = Self::new(self.decl.clone());
         prover.frames.clear();
-        let mut map = HashMap::from([(self.meta.downgrade(), prover.meta.downgrade())]);
 
         // Rebuild the tree onto fresh memory.
-        prover.replay(prover.frame.downgrade(), self.frame.downgrade(), &mut map);
+        prover.replay(prover.frame.downgrade(), self.frame.downgrade());
 
         for frame in prover.frames.iter_mut() {
             frame.borrow_mut().compute_domain();

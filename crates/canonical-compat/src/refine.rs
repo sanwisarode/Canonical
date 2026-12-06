@@ -105,7 +105,7 @@ async fn term(State(state): State<Arc<Mutex<AppState>>>) -> Json<serde_json::Val
     let next = components.first()
         .map(|c| c.next.meta.borrow() as *const Meta as usize);
     let components : Vec<Vec<String>> = components.iter().map(|c|
-        std::iter::once(&c.next.meta).chain(c.unassigned.iter()).map(|m|
+        c.unassigned.iter().map(|m|
             m.borrow().typ.as_ref().unwrap().0.borrow().name.clone()
         ).collect()
     ).collect();

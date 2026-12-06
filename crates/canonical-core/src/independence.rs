@@ -9,6 +9,7 @@ use union_find::{UnionFind, UnionBySize, QuickUnionUf};
 /// An independent component produced by split
 pub struct Component {
     pub next: MetaInfo,
+    /// Every metavariable of the component, `next` included, in `split` order.
     pub unassigned: Vec<W<Meta>>,
     pub meta_entropy: f64,
 }
@@ -71,13 +72,8 @@ fn select_next(component: &[W<Meta>], infos: &[MetaInfo]) -> usize {
 fn to_component(component: &Vec<W<Meta>>) -> Component {
     let mut infos: Vec<MetaInfo> = component.iter().map(|x| MetaInfo::new(x.clone())).collect();
     let meta_entropy = entropy(&infos);
-    let next_index = select_next(&component, &infos);
-    let next = infos.swap_remove(next_index);
-
-    let mut unassigned: Vec<W<Meta>> = component.into_iter().map(|x| x.clone()).collect();
-    // We use swap_remove for O(1) complexity since ordering does not matter anymore.
-    unassigned.swap_remove(next_index);
-    Component { next, unassigned, meta_entropy }
+    let next = infos.swap_remove(select_next(&component, &infos));
+    Component { next, unassigned: component.clone(), meta_entropy }
 }
 
 /// Union metavariables whose assignments interact.
