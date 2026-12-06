@@ -20,6 +20,7 @@ struct Frame {
     fuel: f64,
     extra_entropy: f64,
     parent: Option<W<Frame>>,
+    unknown: bool,
 
     /// The owned children frames. This is `None` if the current frame is
     /// unassigned.
@@ -37,7 +38,7 @@ pub struct Prover {
 
 impl Frame {
     fn new(component: Component, parent: Option<W<Frame>>) -> Self {
-        Frame { total_weight: 0.0, component, fuel: 0.0, extra_entropy: 0.0, parent, domain: Vec::new(), stats: SearchInfo::new_frame(), children: None }
+        Frame { total_weight: 0.0, component, fuel: 0.0, extra_entropy: 0.0, parent, domain: Vec::new(), stats: SearchInfo::new_frame(), children: None, unknown: false }
     }
 
     fn contains(&self, meta: &W<Meta>) -> bool {
@@ -80,7 +81,7 @@ impl Frame {
     /// Adds new statistics information to the original `bin` of this metavariable.
     pub fn log(&self) {
         META_CONTROL.with_data_mut(|map| 
-            map.entry(self.component.next.bin).or_insert_with(MetaStats::new).accumulate(self.component.meta_entropy, &self.stats));
+            map.entry(self.component.next.bin).or_insert_with(MetaStats::new).accumulate(self.component.meta_entropy, &self.stats, self.unknown));
     }
 }
 
@@ -263,8 +264,6 @@ impl Prover {
             frame.children = None;
             self.frames.push(parent);
             self.size -= 1;
-        } else if !frame.domain.is_empty() {
-            frame.stats.unknown = true;
         }
     }
 
@@ -277,18 +276,13 @@ impl Prover {
     // Moving parallelism branch of dfs to new function
     fn parallelize_frame<F>(&mut self, mut frame: W<Frame>, max_size: usize, callback: &F) where F: Fn(Term) + Send + Sync {
         let mut provers = Vec::new();
-        // let mut domain = Vec::new();
-        // domain.append(&mut frame.domain); // ownership hack
+        let parent = frame.borrow_mut().parent.take();
         while let Some(element) = frame.clone().borrow_mut().domain.pop() {
-            // no need to add components.
-            // let components = frame.assign(self.frames.len() + 1, element);
-            // self.components.extend(components);
-            // self.frames.push(frame);
             let children = self.assign(frame.clone(), element);
             if children.iter().any(|x| x.borrow().prune()) {
                 let stats = frame.borrow_mut().component.next.meta.borrow_mut().unassign();
                 frame.borrow_mut().stats.add_branch(&stats);
-                frame.borrow_mut().stats.unknown = true;
+                frame.borrow_mut().unknown = true;
                 continue;
             }
 
@@ -302,15 +296,9 @@ impl Prover {
             self.size -= 1;
             self.frames.truncate(len);
             frame.borrow_mut().children = None;
-
-            // regain ownership
-            // frame = self.frames.pop().unwrap();
-
-
             frame.borrow_mut().component.next.meta.borrow_mut().unassign();
-            
-            // self.components.truncate(frame.truncate);
         }
+        frame.borrow_mut().parent = parent;
 
         let options = provers.len();
         NUM_JOBS.fetch_add(options, Ordering::Relaxed);
@@ -320,6 +308,7 @@ impl Prover {
         NUM_JOBS.fetch_sub(options, Ordering::Relaxed);
 
         for prover in &provers {
+            frame.borrow_mut().unknown |= prover.frame.borrow().unknown;
             frame.borrow_mut().stats.add_branch(&prover.frame.borrow().stats);
         }
     }
@@ -363,7 +352,7 @@ impl Prover {
                     if children.iter().any(|x| x.borrow().prune()) {
                         let stats = frame.borrow_mut().component.next.meta.borrow_mut().unassign();
                         frame.borrow_mut().stats.add_branch(&stats);
-                        frame.borrow_mut().stats.unknown = true;
+                        frame.borrow_mut().unknown = true;
                         self.frames.push(frame);
                     } else {
                         self.size += 1;
@@ -376,13 +365,15 @@ impl Prover {
                     continue;
                 }
             } else {
-                frame.borrow_mut().stats.unknown = true;
+                frame.borrow_mut().unknown = true;
             }
 
-            if let Some(parent) = frame.borrow().parent.clone() {
+            if let Some(mut parent) = frame.borrow().parent.clone() {
                 frame.borrow().log();
+                parent.borrow_mut().unknown |= frame.borrow().unknown;
                 self.backtrack(parent);
             } else {
+                self.frame.borrow_mut().unknown = frame.borrow().unknown; // for parallel branches, for now.
                 self.frames.push(frame); // last iteration adds the frame back.
                 return false
             }
@@ -398,9 +389,8 @@ unsafe impl Sync for Prover {}
 
 impl Prover {
     fn replay(&mut self, mut new_frame: W<Frame>, orig_frame: W<Frame>, map: &mut HashMap<W<Meta>, W<Meta>>) {
+        if orig_frame.borrow().parent.is_none() { new_frame.borrow_mut().parent = None; }
         new_frame.borrow_mut().select(map[&orig_frame.borrow().component.next.meta].clone());
-  
-        new_frame.borrow_mut().stats = SearchInfo::new_branch();
         new_frame.borrow_mut().initialize(orig_frame.borrow().fuel, orig_frame.borrow().extra_entropy);
         new_frame.borrow_mut().total_weight = orig_frame.borrow().total_weight;
 
