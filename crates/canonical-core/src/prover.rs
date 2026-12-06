@@ -51,8 +51,13 @@ impl Frame {
         self.component.next = MetaInfo::new(meta);
     }
 
-    fn populate(&mut self, fuel: f64, extra_entropy: f64) {
+    fn initialize(&mut self, fuel: f64, extra_entropy: f64) {
         self.component.next.meta.borrow_mut().had_rigid_equation = self.component.next.has_rigid_equation;
+        self.fuel = fuel;
+        self.extra_entropy = extra_entropy;
+    }
+
+    fn compute_domain(&mut self) {
         let mut domain = Vec::new();
         let mut total_weight = 0.0;
         for (db, linked) in self.component.next.meta.borrow().gamma.iter_unify(
@@ -65,8 +70,6 @@ impl Frame {
         }
         domain.reverse();
         self.total_weight = total_weight;
-        self.fuel = fuel;
-        self.extra_entropy = extra_entropy;
         self.domain = domain;
     }
 
@@ -117,7 +120,7 @@ impl Prover {
         for component in components {
             let entropy = extra_entropy + sum - component.meta_entropy;
             let mut child_frame = Frame::new(component, Some(frame.clone()));
-            child_frame.populate(fuel, entropy);
+            child_frame.initialize(fuel, entropy);
             let child = S::new(child_frame);
             children.push(child);
         }
@@ -129,12 +132,15 @@ impl Prover {
         let Some(i) = self.frames.iter().position(|f| f.borrow().contains(&meta)) else { return false; };
         let mut frame = self.frames[i].clone();
         frame.borrow_mut().select(meta);
-        frame.borrow_mut().populate(1e4, 0.0);
+        frame.borrow_mut().initialize(1e4, 0.0);
         let Some(j) = frame.borrow().domain.iter().position(|e| e.0.head.0.0 == head.0.0 && e.0.head.1 == head.1) else { return false; };
         let element = frame.borrow_mut().domain.remove(j);
-        let children = self.assign(frame.clone(), element);
+        let mut children = self.assign(frame.clone(), element);
         self.frames.swap_remove(i);
-        self.frames.extend(children.iter().map(|f| f.downgrade()));
+        for child in children.iter_mut() {
+            child.borrow_mut().compute_domain();
+            self.frames.push(child.downgrade());
+        }
         frame.borrow_mut().children = Some(children);
         self.size += 1;
         true
@@ -146,7 +152,7 @@ impl Prover {
         let Some(idx) = self.frames.iter().position(|f| f.borrow().contains(&next_root)) else { return false };
         let orig = self.frames[idx].clone();
         orig.clone().borrow_mut().select(next_root.clone());
-        orig.clone().borrow_mut().populate(1e4, 0.0);
+        orig.clone().borrow_mut().initialize(1e4, 0.0);
 
         let component = Component { unassigned: Vec::new(), next: MetaInfo::new(next_root.clone()), meta_entropy: 0.0 };
         let frame = S::new(Frame::new(component, None));
@@ -174,14 +180,16 @@ impl Prover {
             let components = split(&siblings);
             let sum: f64 = components.iter().map(|p| p.meta_entropy).sum();
             let mut children = Vec::new();
+            self.frames.remove(idx);
             for component in components {
                 let entropy = extra + sum - component.meta_entropy;
                 let mut child = Frame::new(component, Some(orig.clone()));
-                child.populate(fuel, entropy);
-                children.push(S::new(child));
+                child.initialize(fuel, entropy);
+                child.compute_domain();
+                let child = S::new(child);
+                self.frames.push(child.downgrade());
+                children.push(child);
             }
-            self.frames.swap_remove(idx);
-            self.frames.extend(children.iter().map(|f| f.downgrade()));
             orig.clone().borrow_mut().children = Some(children);
             self.size += 1;
         }
@@ -204,7 +212,8 @@ impl Prover {
             let max_size = ((depth as f32).ln_1p()*4.0) as usize;
             if verbose { println!("entropy (log): {}", (depth as f32).ln_1p()); }
             // self.frame.borrow_mut().fuel = depth;
-            self.frame.borrow_mut().populate(depth, 0.0);
+            self.frame.borrow_mut().initialize(depth, 0.0);
+            self.frame.borrow_mut().compute_domain();
             self.dfs(max_size, callback);
 
             // if verbose { println!("ratio: {}", result.steps as f32 / previous_steps as f32); }
@@ -338,10 +347,8 @@ impl Prover {
                 // Root-only (basic): if frame.borrow().parent.is_none() && self.parallelize(frame.borrow()) {
                 if self.parallelize(frame.borrow()) {
                     self.parallelize_frame(frame.clone(), max_size, callback);
-                    self.backtrack(self.frame.downgrade());
-                    return false
                 } else if let Some(element) = frame.borrow_mut().domain.pop() {
-                    let children = self.assign(frame.clone(), element);
+                    let mut children = self.assign(frame.clone(), element);
                     if children.iter().any(|x| x.borrow().prune()) {
                         let stats = frame.borrow_mut().component.next.meta.borrow_mut().unassign();
                         frame.borrow_mut().stats.add_branch(&stats);
@@ -349,7 +356,10 @@ impl Prover {
                         self.frames.push(frame);
                     } else {
                         self.size += 1;
-                        self.frames.extend(children.iter().map(|x| x.downgrade()));
+                        for child in children.iter_mut() {
+                            child.borrow_mut().compute_domain();
+                            self.frames.push(child.downgrade());
+                        }
                         frame.borrow_mut().children = Some(children);
                     }
                     continue;
@@ -380,7 +390,8 @@ impl Prover {
         new_frame.borrow_mut().select(map[&orig_frame.borrow().component.next.meta].clone());
   
         new_frame.borrow_mut().stats = SearchInfo::new_branch();
-        new_frame.borrow_mut().populate(orig_frame.borrow().fuel, orig_frame.borrow().extra_entropy);
+        new_frame.borrow_mut().initialize(orig_frame.borrow().fuel, orig_frame.borrow().extra_entropy);
+        new_frame.borrow_mut().total_weight = orig_frame.borrow().total_weight;
 
         // An unassigned frame (children == None) is a frontier leaf: nothing to
         // replay. Its fresh domain was computed above.
@@ -426,6 +437,10 @@ impl Clone for Prover {
 
         // Rebuild the tree onto fresh memory.
         prover.replay(prover.frame.downgrade(), self.frame.downgrade(), &mut map);
+
+        for frame in prover.frames.iter_mut() {
+            frame.borrow_mut().compute_domain();
+        }
 
         prover
     }
