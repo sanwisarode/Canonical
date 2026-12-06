@@ -5,7 +5,7 @@ use std::io::BufReader;
 // use canonical_core::memory::S;
 use canonical_core::prover::Prover;
 use canonical_core::search::*;
-use canonical_core::stats::{LIMIT, STEP_COUNT};
+use canonical_core::stats::STEP_COUNT;
 use std::fs;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -29,8 +29,7 @@ fn load(path: &str) -> IRDecl {
 pub fn ab_test<F: Fn(bool)>(n: usize, seed: Option<u64>, configure: F) {
     let seed = seed.unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64);
     println!("seed: {seed}");
-    watchdog();
-    LIMIT.store(std::env::var("STEP_LIMIT").ok().and_then(|s| s.parse().ok()).unwrap_or(STEP_LIMIT), Ordering::Release);
+    watchdog(std::env::var("STEP_LIMIT").ok().and_then(|s| s.parse().ok()).unwrap_or(STEP_LIMIT));
 
     let files = sample_files("Results", n, seed);
     let mut solved = [0u32; 2];
@@ -97,17 +96,19 @@ fn sample_files(dir: &str, n: usize, seed: u64) -> Vec<PathBuf> {
     files
 }
 
-/// Cancel the ongoing search if no steps occur for two consecutive seconds.
-fn watchdog() {
-    std::thread::spawn(|| {
+/// Cancel the ongoing search at `limit` steps, or if no steps occur for two consecutive seconds.
+fn watchdog(limit: u32) {
+    std::thread::spawn(move || {
         let mut prev = u32::MAX;
         let mut stalled = 0;
         loop {
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(1));
+            // Read the flag first: a search resets `STEP_COUNT` before it sets the flag.
+            let running = RUN.flag.load(Ordering::Relaxed);
             let count = STEP_COUNT.load(Ordering::Relaxed);
-            stalled = if count == prev && RUN.flag.load(Ordering::Relaxed) { stalled + 1 } else { 0 };
-            if stalled >= 2 {
-                eprintln!("watchdog: search stalled, cancelling");
+            stalled = if count == prev && running { stalled + 1 } else { 0 };
+            if stalled >= 2000 { eprintln!("watchdog: search stalled, cancelling"); }
+            if stalled >= 2000 || running && count >= limit {
                 RUN.flag.store(false, Ordering::Relaxed);
             }
             prev = count;
