@@ -50,7 +50,7 @@ pub fn assignment_op(data: HashMap<usize, AssignmentStats>, acc: &mut HashMap<us
 pub struct MetaInfo {
     pub meta: W<Meta>,
     pub has_rigid_equation: bool,
-    bin: usize,
+    pub bin: usize,
     /// The `MetaStats` for `bin`.
     pub current_stats: MetaStats,
     /// The sum of `stats` for all possible future bins of this metavariable. 
@@ -72,12 +72,6 @@ impl MetaInfo {
         future_stats.add(current_stats.clone());
 
         MetaInfo { meta, has_rigid_equation, bin, current_stats, future_stats }
-    }
-    
-    /// Adds new statistics information to the original `bin` of this metavariable.
-    pub fn log(&self, entropy_gain: f64) {
-        META_CONTROL.with_data_mut(|map| 
-            map.entry(self.bin).or_insert_with(MetaStats::new).accumulate(entropy_gain, &self.meta.borrow().stats));
     }
 }
 
@@ -103,6 +97,10 @@ impl SearchInfo {
 
     pub fn new_meta() -> Self {
         SearchInfo { steps: 1.0, completed: true, unknown: false }
+    }
+
+    pub fn new_frame() -> Self {
+        SearchInfo { steps: 1.0, completed: false, unknown: false }
     }
 
     /// Add `info` into `self`.
@@ -139,7 +137,7 @@ impl MetaStats {
     }
 
     /// Add the metavariable lifetime `info` to the statistics.
-    fn accumulate(&mut self, entropy_gain: f64, info: &SearchInfo) {
+    pub fn accumulate(&mut self, entropy_gain: f64, info: &SearchInfo) {
         self.attempts += 1;
         self.steps += info.steps;
         if info.completed {

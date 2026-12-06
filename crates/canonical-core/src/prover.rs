@@ -37,7 +37,7 @@ pub struct Prover {
 
 impl Frame {
     fn new(component: Component, parent: Option<W<Frame>>) -> Self {
-        Frame { total_weight: 0.0, component, fuel: 0.0, extra_entropy: 0.0, parent, domain: Vec::new(), stats: SearchInfo::new_meta(), children: None }
+        Frame { total_weight: 0.0, component, fuel: 0.0, extra_entropy: 0.0, parent, domain: Vec::new(), stats: SearchInfo::new_frame(), children: None }
     }
 
     fn contains(&self, meta: &W<Meta>) -> bool {
@@ -75,6 +75,12 @@ impl Frame {
 
     fn prune(&self) -> bool {
         return self.fuel < self.component.meta_entropy + self.extra_entropy;
+    }
+
+    /// Adds new statistics information to the original `bin` of this metavariable.
+    pub fn log(&self) {
+        META_CONTROL.with_data_mut(|map| 
+            map.entry(self.component.next.bin).or_insert_with(MetaStats::new).accumulate(self.component.meta_entropy, &self.stats));
     }
 }
 
@@ -258,7 +264,7 @@ impl Prover {
             self.frames.push(parent);
             self.size -= 1;
         } else if !frame.domain.is_empty() {
-            frame.component.next.meta.borrow_mut().stats.unknown = true;
+            frame.stats.unknown = true;
         }
     }
 
@@ -279,6 +285,12 @@ impl Prover {
             // self.components.extend(components);
             // self.frames.push(frame);
             let children = self.assign(frame.clone(), element);
+            if children.iter().any(|x| x.borrow().prune()) {
+                let stats = frame.borrow_mut().component.next.meta.borrow_mut().unassign();
+                frame.borrow_mut().stats.add_branch(&stats);
+                frame.borrow_mut().stats.unknown = true;
+                continue;
+            }
 
             self.size += 1;
             let len = self.frames.len();
@@ -307,7 +319,6 @@ impl Prover {
 
         NUM_JOBS.fetch_sub(options, Ordering::Relaxed);
 
-        frame.borrow_mut().stats = SearchInfo::new_branch();
         for prover in &provers {
             frame.borrow_mut().stats.add_branch(&prover.frame.borrow().stats);
         }
@@ -352,7 +363,7 @@ impl Prover {
                     if children.iter().any(|x| x.borrow().prune()) {
                         let stats = frame.borrow_mut().component.next.meta.borrow_mut().unassign();
                         frame.borrow_mut().stats.add_branch(&stats);
-                        frame.borrow_mut().component.next.meta.borrow_mut().stats.unknown = true;
+                        frame.borrow_mut().stats.unknown = true;
                         self.frames.push(frame);
                     } else {
                         self.size += 1;
@@ -365,11 +376,11 @@ impl Prover {
                     continue;
                 }
             } else {
-                frame.borrow_mut().component.next.meta.borrow_mut().stats.unknown = true;
+                frame.borrow_mut().stats.unknown = true;
             }
 
             if let Some(parent) = frame.borrow().parent.clone() {
-                frame.borrow().component.next.log(frame.borrow().component.meta_entropy);
+                frame.borrow().log();
                 self.backtrack(parent);
             } else {
                 self.frames.push(frame); // last iteration adds the frame back.
