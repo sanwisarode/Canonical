@@ -42,10 +42,3 @@ impl MetaInfo {
         ((1.0 - prob_non_rigid) + prob_non_rigid*steps_per_completion*intractability).clamp(1.0, 1000.0)
     }
 }
-
-impl AssignmentInfo {
-    /// Weight between the children of a DFS node.
-    pub fn weight(&self) -> f64 {
-        1.0
-    }
-}

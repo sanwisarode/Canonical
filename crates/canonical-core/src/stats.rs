@@ -5,6 +5,7 @@ use arc_swap::ArcSwap;
 use rustc_hash::FxHashMap as HashMap;
 use once_cell::sync::Lazy;
 use crate::prover::NUM_JOBS;
+use crate::heuristic::weight;
 use thread_local_collect::tlm::probed::{Control, Holder};
 use std::thread::ThreadId;
 
@@ -154,7 +155,9 @@ pub struct AssignmentInfo {
     pub had_rigid_equation: bool,
     pub has_rigid_type: bool,
     bin: usize,
-    pub stats: AssignmentStats
+    pub stats: AssignmentStats,
+    /// The model's weight of the assigned premise for the goal: its share of the frame's fuel.
+    pub weight: f64
 }
 
 impl AssignmentInfo {
@@ -164,12 +167,13 @@ impl AssignmentInfo {
         let had_rigid_equation = meta.borrow().had_rigid_equation;
         let has_rigid_type = meta.borrow().assignment.as_ref().unwrap().has_rigid_type;
         // Bins are keyed by the indices of the goal and the assigned premise, with the low bit for `has_rigid_type`.
-        let goal = meta.borrow().typ.as_ref().unwrap().0.borrow().index;
-        let premise = meta.borrow().assignment.as_ref().unwrap().decl.borrow().index;
-        let bin = goal << 33 | premise << 1 | has_rigid_type as usize;
+        let goal = meta.borrow().typ.as_ref().unwrap().0.clone();
+        let premise = meta.borrow().assignment.as_ref().unwrap().decl.clone();
+        let bin = goal.borrow().index << 33 | premise.borrow().index << 1 | has_rigid_type as usize;
         let stats = ASSIGNMENT_MAP.load().get(&bin).map(|x| x.clone()).unwrap_or_else(AssignmentStats::new);
+        let weight = weight(&goal, &premise);
 
-        AssignmentInfo { meta, constraints_generated, had_rigid_equation, has_rigid_type, bin, stats }
+        AssignmentInfo { meta, constraints_generated, had_rigid_equation, has_rigid_type, bin, stats, weight }
     }
 
     /// Adds new statistics information to the original `bin` of this assignment.

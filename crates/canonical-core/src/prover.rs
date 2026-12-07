@@ -58,7 +58,7 @@ impl Frame {
             self.component.next.meta.borrow().typ.as_ref().unwrap().0.clone()) {
             let attempt = test(db, linked, self.component.next.meta.clone());
             if let Some(Some(result)) = attempt {
-                total_weight += result.2.weight();
+                total_weight += result.2.weight;
                 domain.push(result);
             }
         }
@@ -110,7 +110,7 @@ impl Prover {
         let mut unassigned = frame.borrow().component.unassigned.clone();
         unassigned.retain(|m| *m != frame.borrow().component.next.meta);
         unassigned.extend(assn.args.iter().map(|x| x.downgrade()));
-        let fuel =  frame.borrow().fuel * (info.weight() / frame.borrow().total_weight);
+        let fuel =  frame.borrow().fuel * (info.weight / frame.borrow().total_weight);
         let extra_entropy =  frame.borrow().extra_entropy;
         frame.borrow_mut().component.next.meta.borrow_mut().assign(assn, constraints);
 
