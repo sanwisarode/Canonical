@@ -25,28 +25,6 @@ impl Run {
 /// harness in canonical-compat will run with it off (A) and on (B).
 pub static EXPERIMENT: AtomicBool = AtomicBool::new(false);
 
-/// Results from a DFS subtree. 
-#[derive(Clone)]
-pub struct DFSResult {
-    pub unknown_count: u32,
-    pub solution_count: u32,
-    pub steps: u32,
-    pub entropy: f64,
-    pub branching: usize,
-    pub attempts: u32
-}
-
-impl DFSResult {
-    /// Add `other` into `self`.
-    pub fn add(&mut self, other: Self) {
-        self.unknown_count += other.unknown_count;
-        self.steps += other.steps;
-        self.solution_count += other.solution_count;
-        self.branching += other.branching;
-        self.attempts += other.attempts;
-    }
-}
-
 /// Construct and test the `Assignment` from refining `meta` with `head`.
 pub fn test(head: DeBruijnIndex, curr: W<Linked>, mut meta: W<Meta>) -> Option<Option<(Assignment, Vec<Box<dyn Constraint>>, AssignmentInfo)>> {
     let Some(context) = curr.borrow().node.entry.context.as_ref() else { return None };

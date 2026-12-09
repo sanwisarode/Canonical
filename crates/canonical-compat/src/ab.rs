@@ -46,8 +46,8 @@ pub fn ab_test<F: Fn(bool)>(n: usize, seed: Option<u64>, configure: F) {
                 configure(enabled);
                 let mut prover = Prover::new(decl.downgrade(), RUN.clone());
                 let solved = AtomicBool::new(false);
-                let steps = prover.prove(&|_| solved.store(true, Ordering::Relaxed), false).0.steps;
-                (steps, solved.into_inner())
+                prover.prove(&|_| solved.store(true, Ordering::Relaxed), false);
+                (STEP_COUNT.load(Ordering::Relaxed), solved.into_inner())
             })
         }));
         let Ok([(a_steps, a_solved), (b_steps, b_solved)]) = results else {

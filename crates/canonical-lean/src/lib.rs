@@ -4,6 +4,7 @@ use canonical_compat::ir::*;
 use canonical_core::core::*;
 use canonical_core::prover::*;
 use canonical_core::search::*;
+use canonical_core::stats::SearchInfo;
 use std::thread;
 use std::time::Duration;
 use std::sync::atomic::Ordering;
@@ -317,7 +318,7 @@ pub struct CanonicalResult {
     time: f32
 }
 
-fn to_canonical_result(terms: *const LeanArrayObject, result: DFSResult, time: f32) -> *const CanonicalResult {
+fn to_canonical_result(terms: *const LeanArrayObject, result: SearchInfo, time: f32) -> *const CanonicalResult {
     unsafe {
         let scalar_sz = std::mem::size_of::<u32>()*4 + std::mem::size_of::<f32>();
         let o = lean_alloc_ctor(0, 1, scalar_sz) as *mut CanonicalResult;
@@ -392,7 +393,7 @@ pub extern "C" fn rule_to_string(rule: *const LeanRule) -> *const LeanStringObje
 }
 
 /// Starts `prover`, appending solutions to `terms` and sending on `sender` once complete.
-fn main(mut prover: Prover, sender: Sender<()>, count: usize, terms: Arc<Mutex<Vec<IRExpr>>>) -> (DFSResult, u32) {
+fn main(mut prover: Prover, sender: Sender<()>, count: usize, terms: Arc<Mutex<Vec<IRExpr>>>) -> SearchInfo {
     prover.prove(&|term: Term| {
         let mut v = terms.lock().unwrap();
         let bindings = term.base.borrow().gamma.linked.as_ref().unwrap().borrow().node.bindings.clone();
@@ -486,7 +487,7 @@ pub unsafe extern "C" fn canonical(decl: *const LeanDecl, timeout: u64, count: u
         let _ = rx.recv_timeout(Duration::from_secs(timeout));
         RUN.flag.store(false, Ordering::Relaxed);
         match worker.join() {
-            Ok((result, _last_level_steps)) => {
+            Ok(result) => {
                 let v = arc.lock().unwrap();
                 let terms = to_lean_array(&v.iter().map(|x| to_lean_expr(x) as *const LeanObject).collect());
                 let time = SystemTime::now().duration_since(start).unwrap().as_secs_f32();

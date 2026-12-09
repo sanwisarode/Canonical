@@ -78,22 +78,18 @@ impl MetaInfo {
 /// `assignment` values accumulate over the DFS subtree after the metavariable is given an assignment.
 #[derive(Clone)]
 pub struct SearchInfo {
-    pub steps: f64,
+    pub steps: u32,
     pub completed: bool
 }
 
 impl SearchInfo {
     /// The `SearchInfo` of a new metavariable.
     pub fn new_branch() -> Self {
-        SearchInfo { steps: 0.0, completed: false }
+        SearchInfo { steps: 0, completed: false }
     }
 
     pub fn new_meta() -> Self {
-        SearchInfo { steps: 1.0, completed: true }
-    }
-
-    pub fn new_frame() -> Self {
-        SearchInfo { steps: 1.0, completed: false }
+        SearchInfo { steps: 1, completed: true }
     }
 
     /// Add `info` into `self`.
@@ -128,7 +124,7 @@ impl MetaStats {
     /// Add the metavariable lifetime `info` to the statistics.
     pub fn accumulate(&mut self, entropy_gain: f64, info: &SearchInfo, unknown: bool) {
         self.attempts += 1;
-        self.steps += info.steps;
+        self.steps += info.steps as f64;
         if info.completed {
             self.completed_count += 1;
         }
