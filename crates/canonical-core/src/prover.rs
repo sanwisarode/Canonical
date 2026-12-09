@@ -11,11 +11,11 @@ use crate::independence::{split, Component};
 /// The number of Rayon jobs yet to be completed.
 pub static NUM_JOBS: AtomicUsize = AtomicUsize::new(0);
 
-struct Frame {
+pub struct Frame {
     domain: Vec<(Assignment, Vec<Box<dyn Constraint>>, AssignmentInfo)>,
     total_weight: f64,
     stats: SearchInfo,
-    component: Component,
+    pub component: Component,
     fuel: f64,
     extra_entropy: f64,
     parent: Option<W<Frame>>,
@@ -23,7 +23,7 @@ struct Frame {
 
     /// The owned children frames. This is `None` if the current frame is
     /// unassigned.
-    children: Option<Vec<S<Frame>>>
+    pub children: Option<Vec<S<Frame>>>
 }
 
 pub struct Prover {
@@ -34,8 +34,8 @@ pub struct Prover {
     search_root: W<Frame>,
     /// Cleared to stop the search, from outside or by a solution.
     pub run: Arc<Run>,
-    size: usize,
-    leaves: Vec<W<Frame>>,
+    pub size: usize,
+    pub leaves: Vec<W<Frame>>,
     decl: W<Decl>,
     _owned_linked: Vec<S<Linked>>
 }
@@ -45,13 +45,13 @@ impl Frame {
         Frame { total_weight: 0.0, component, fuel: 0.0, extra_entropy: 0.0, parent, domain: Vec::new(), stats: SearchInfo::new_branch(), children: None, unknown: false }
     }
 
-    fn initialize(&mut self, fuel: f64, extra_entropy: f64) {
+    pub fn initialize(&mut self, fuel: f64, extra_entropy: f64) {
         self.component.next.meta.borrow_mut().had_rigid_equation = self.component.next.has_rigid_equation;
         self.fuel = fuel;
         self.extra_entropy = extra_entropy;
     }
 
-    fn compute_domain(&mut self) {
+    pub fn compute_domain(&mut self) {
         let mut domain = Vec::new();
         let mut total_weight = 0.0;
         for (db, linked) in self.component.next.meta.borrow().gamma.iter_unify(
@@ -105,7 +105,7 @@ impl Prover {
         }
     }
 
-    fn assign(&mut self, mut frame: W<Frame>, element: (Assignment, Vec<Box<dyn Constraint>>, AssignmentInfo)) -> Vec<S<Frame>> {
+    pub fn assign(&mut self, mut frame: W<Frame>, element: (Assignment, Vec<Box<dyn Constraint>>, AssignmentInfo)) -> Vec<S<Frame>> {
         let (assn, constraints, info) = element;
         let mut unassigned = frame.borrow().component.unassigned.clone();
         unassigned.retain(|m| *m != frame.borrow().component.next.meta);
@@ -126,25 +126,6 @@ impl Prover {
             children.push(child);
         }
         return children;
-    }
-
-    /// Apply a user choice while keeping the frame tree consistent.
-    pub fn refine(&mut self, meta: W<Meta>, head: DeBruijnIndex) -> bool {
-        let Some(i) = self.leaves.iter().position(|f| f.borrow().component.unassigned.contains(&meta)) else { return false; };
-        let mut frame = self.leaves[i].clone();
-        frame.borrow_mut().component.next = MetaInfo::new(meta);
-        frame.borrow_mut().initialize(1e4, 0.0);
-        let Some(j) = frame.borrow().domain.iter().position(|e| e.0.head.0.0 == head.0.0 && e.0.head.1 == head.1) else { return false; };
-        let element = frame.borrow_mut().domain.remove(j);
-        let mut children = self.assign(frame.clone(), element);
-        self.leaves.swap_remove(i);
-        for child in children.iter_mut() {
-            child.borrow_mut().compute_domain();
-            self.leaves.push(child.downgrade());
-        }
-        frame.borrow_mut().children = Some(children);
-        self.size += 1;
-        true
     }
 
     pub fn complete(&mut self, next_root: W<Meta>) -> bool {

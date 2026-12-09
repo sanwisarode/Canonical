@@ -9,6 +9,7 @@ use canonical_core::core::*;
 use canonical_core::memory::*;
 use canonical_core::prover::Prover;
 use canonical_core::search::*;
+use canonical_core::stats::MetaInfo;
 use canonical_core::independence::split;
 use serde::Deserialize;
 use serde_json::json;
@@ -142,7 +143,7 @@ async fn assign(
     let mut i = 0;
 
     while i < AUTOFILL_LIMIT {
-        if !new.refine(meta, db) {
+        if !refine(&mut new, meta, db) {
             break;
         }
 
@@ -165,6 +166,25 @@ async fn assign(
     state.undo.push(prev);
 
     Json(json!({}))
+}
+
+/// Apply a user choice: assign `head` to `meta` in the leaf that holds it.
+fn refine(prover: &mut Prover, meta: W<Meta>, head: DeBruijnIndex) -> bool {
+    let Some(i) = prover.leaves.iter().position(|f| f.borrow().component.unassigned.contains(&meta)) else { return false };
+    let mut frame = prover.leaves[i].clone();
+    frame.borrow_mut().component.next = MetaInfo::new(meta.clone());
+    frame.borrow_mut().initialize(1e4, 0.0);
+    let linked = meta.borrow().gamma.sub_es(head.0).linked.unwrap();
+    let Some(Some(element)) = test(head, linked, meta) else { return false };
+    let mut children = prover.assign(frame.clone(), element);
+    prover.leaves.swap_remove(i);
+    for child in children.iter_mut() {
+        child.borrow_mut().compute_domain();
+        prover.leaves.push(child.downgrade());
+    }
+    frame.borrow_mut().children = Some(children);
+    prover.size += 1;
+    true
 }
 
 /// Undo an assignment.
