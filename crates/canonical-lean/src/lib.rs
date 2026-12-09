@@ -393,19 +393,14 @@ pub extern "C" fn rule_to_string(rule: *const LeanRule) -> *const LeanStringObje
 }
 
 /// Starts `prover`, appending solutions to `terms` and sending on `sender` once complete.
-fn main(mut prover: Prover, sender: Sender<()>, count: usize, terms: Arc<Mutex<Vec<IRExpr>>>) -> SearchInfo {
-    prover.prove(&|term: Term| {
-        let mut v = terms.lock().unwrap();
+fn main(mut prover: Prover, sender: Sender<()>, terms: Arc<Mutex<Vec<IRExpr>>>) -> SearchInfo {
+    if prover.prove(false) {
+        let term = prover.get_term();
         let bindings = term.base.borrow().gamma.linked.as_ref().unwrap().borrow().node.bindings.clone();
-        let ir_term = IRExpr::from_lambda::<false>(term, bindings, false);
-        if v.len() < count && v.iter().all(|x| x != &ir_term) {
-            v.push(ir_term);
-        }
-        if v.len() >= count {
-            RUN.flag.store(false, Ordering::Relaxed);
-            sender.send(()).unwrap();
-        }
-    }, false)
+        terms.lock().unwrap().push(IRExpr::from_lambda::<false>(term, bindings, false));
+    }
+    sender.send(()).unwrap();
+    prover.stats()
 }
 
 pub struct Lock {
@@ -466,7 +461,7 @@ where
 
 /// `canonical` in Lean.
 #[no_mangle]
-pub unsafe extern "C" fn canonical(decl: *const LeanDecl, timeout: u64, count: usize, ai: u8) -> *const LeanResult {
+pub unsafe extern "C" fn canonical(decl: *const LeanDecl, timeout: u64, _count: usize, ai: u8) -> *const LeanResult {
     let instance = INSTANCE.lock().unwrap();
     to_lean_result(Some(instance), || {
         let ir_decl = to_ir_decl(decl);
@@ -481,7 +476,7 @@ pub unsafe extern "C" fn canonical(decl: *const LeanDecl, timeout: u64, count: u
         let start = SystemTime::now();
 
         let worker = thread::spawn(move || {
-            main(prover, tx, count, arc_clone)
+            main(prover, tx, arc_clone)
         });
 
         let _ = rx.recv_timeout(Duration::from_secs(timeout));

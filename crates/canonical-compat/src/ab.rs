@@ -9,7 +9,7 @@ use canonical_core::stats::STEP_COUNT;
 use std::fs;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -45,9 +45,8 @@ pub fn ab_test<F: Fn(bool)>(n: usize, seed: Option<u64>, configure: F) {
             [false, true].map(|enabled| {
                 configure(enabled);
                 let mut prover = Prover::new(decl.downgrade(), RUN.clone());
-                let solved = AtomicBool::new(false);
-                prover.prove(&|_| solved.store(true, Ordering::Relaxed), false);
-                (STEP_COUNT.load(Ordering::Relaxed), solved.into_inner())
+                let solved = prover.prove(false);
+                (STEP_COUNT.load(Ordering::Relaxed), solved)
             })
         }));
         let Ok([(a_steps, a_solved), (b_steps, b_solved)]) = results else {

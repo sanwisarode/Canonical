@@ -3,7 +3,7 @@ use crate::core::*;
 use crate::memory::*;
 use crate::stats::*;
 use rayon::prelude::*;
-use std::sync::atomic::{Ordering, AtomicUsize, AtomicBool};
+use std::sync::atomic::{Ordering, AtomicUsize};
 use std::sync::Arc;
 // use std::time::{Duration, Instant};
 use crate::independence::{split, Component};
@@ -141,12 +141,10 @@ impl Prover {
         let saved_root = std::mem::replace(&mut self.search_root, frame.downgrade());
         let saved_leaves = std::mem::take(&mut self.leaves);
 
-        let solved = AtomicBool::new(false);
-        self.prove(&|_| solved.store(true, Ordering::Relaxed), false);
+        let solved = self.prove(false);
 
         self.search_root = saved_root;
         self.leaves = saved_leaves;
-        let solved = solved.into_inner();
 
         if solved {
             let mut siblings = orig.borrow().component.unassigned.clone();
@@ -177,8 +175,8 @@ impl Prover {
         Term { base: self.meta.downgrade(), es: self.meta.borrow().gamma.clone() }
     }
 
-    /// Start proof search, with a callback for the solution.
-    pub fn prove<F: Fn(Term)>(&mut self, callback: &F, verbose: bool) -> SearchInfo {
+    /// Search under `search_root` by iterative deepening.
+    pub fn prove(&mut self, verbose: bool) -> bool {
         reset();
         self.run.flag.store(true, Ordering::Relaxed);
         let mut root = self.search_root.clone();
@@ -191,18 +189,20 @@ impl Prover {
             root.borrow_mut().unknown = false;
             root.borrow_mut().initialize(depth, 0.0);
             root.borrow_mut().compute_domain();
-            if self.dfs(max_size) {
-                callback(self.get_term());
-                // Fold the statistics of the solution into `root`.
-                self.backtrack(root.clone());
-            } else if !root.borrow().unknown { break } // Exhausted: there is no term at any depth.
+            if self.dfs(max_size) { return true }
+            if !root.borrow().unknown { break } // Exhausted: there is no term at any depth.
             depth *= 3.0;
 
             // Update the global statistics maps.
             META_MAP.store(Arc::new(META_CONTROL.probe_tls()));
             ASSIGNMENT_MAP.store(Arc::new(ASSIGNMENT_CONTROL.probe_tls()));
         }
-        root.borrow().stats.clone()
+        false
+    }
+
+    pub fn stats(&mut self) -> SearchInfo {
+        self.backtrack(self.search_root.clone());
+        self.search_root.borrow().stats.clone()
     }
 
     fn backtrack(&mut self, mut parent: W<Frame>) {
