@@ -205,18 +205,18 @@ impl Meta {
     }
 
     /// Unassign the metavariable, returning constraints to their pre-assignment state.
-    pub fn unassign(&mut self) -> SearchInfo {
+    pub fn unassign(&mut self) -> (SearchInfo, Assignment, Vec<Box<dyn Constraint>>) {
         let mut result = SearchInfo::new_meta();
-        for meta in self.assignment.as_mut().unwrap().changes.iter_mut() {
-            meta.borrow_mut().constraints.pop().unwrap();
-        }
+        let assn = self.assignment.take().unwrap();
+        // Note that constraints on the same metavariable may change order.
+        let constraints: Vec<_> = assn.changes.iter()
+            .map(|meta| meta.clone().borrow_mut().constraints.pop().unwrap()).collect();
         self.codomain_dependence::<true>();
-        for arg in &self.assignment.as_ref().unwrap().args {
+        for arg in &assn.args {
             result.add_arg(&arg.borrow().stats);
             arg.borrow().codomain_dependence::<false>();
         }
-        self.assignment = None;
-        result
+        (result, assn, constraints)
     }
 
     pub fn pop_recursive(&mut self) {

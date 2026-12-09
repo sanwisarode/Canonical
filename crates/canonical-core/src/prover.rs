@@ -186,7 +186,7 @@ impl Prover {
                 }
             }
 
-            let stats = frame.component.next.meta.borrow_mut().unassign();
+            let (stats, ..) = frame.component.next.meta.borrow_mut().unassign();
             frame.stats.add_branch(&stats);
             frame.children = None;
             self.leaves.push(parent);
@@ -204,7 +204,7 @@ impl Prover {
     fn try_assign(&mut self, mut frame: W<Frame>, element: (Assignment, Vec<Box<dyn Constraint>>, AssignmentInfo)) -> Option<Vec<S<Frame>>> {
         let children = self.assign(frame.clone(), element);
         if children.iter().any(|x| x.borrow().prune()) {
-            let stats = frame.borrow_mut().component.next.meta.borrow_mut().unassign();
+            let (stats, ..) = frame.borrow_mut().component.next.meta.borrow_mut().unassign();
             frame.borrow_mut().stats.add_branch(&stats);
             frame.borrow_mut().unknown = true;
             return None
@@ -369,11 +369,5 @@ impl Prover {
         prover.leaves.clear();
         prover.replay(prover.root.downgrade(), self.root.downgrade(), Some(search_root));
         prover
-    }
-}
-
-impl Clone for Prover {
-    fn clone(&self) -> Self {
-        self.fork(&self.search_root, self.run.clone())
     }
 }

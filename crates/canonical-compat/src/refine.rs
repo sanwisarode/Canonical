@@ -7,7 +7,7 @@ use axum::{
 };
 use canonical_core::core::*;
 use canonical_core::memory::*;
-use canonical_core::prover::Prover;
+use canonical_core::prover::{Frame, Prover};
 use canonical_core::search::*;
 use canonical_core::stats::MetaInfo;
 use serde::Deserialize;
@@ -15,7 +15,7 @@ use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
-use std::{mem, thread};
+use std::thread;
 
 /// HTML for the refinement interface.
 const HTML: &str = include_str!("../static/index.html");
@@ -52,14 +52,17 @@ pub async fn start_server(state: AppState) {
     axum::serve(listener, app).await.unwrap();
 }
 
+/// An assignment taken back from a frame: the arguments of `Meta::assign`, and the children.
+pub type Undone = (W<Frame>, Assignment, Vec<Box<dyn Constraint>>, Vec<S<Frame>>);
+
 /// Internal state for the Axum webserver.
 pub struct AppState {
     /// The prover for the term currently being displayed.
     pub current: Prover,
-    /// The undo stack.
-    pub undo: Vec<Prover>,
-    /// The redo stack.
-    pub redo: Vec<Prover>,
+    /// The undo stack: the frames each action assigned, parents first.
+    pub undo: Vec<Vec<W<Frame>>>,
+    /// The redo stack: the assignments of each undone action, children first.
+    pub redo: Vec<Vec<Undone>>,
     /// Whether to automatically make forced moves. 
     pub autofill: bool,
     pub constraints: bool,
@@ -67,6 +70,8 @@ pub struct AppState {
     // For ownership purposes.
     pub _owned_decl: S<Decl>
 }
+
+unsafe impl Send for AppState {}
 
 /// Sent from JS to represent an assignment.
 #[derive(Deserialize, Debug)]
@@ -127,37 +132,25 @@ async fn assign(
         Index::Param(assign.index)
     };
     let mut db = DeBruijnIndex(DeBruijn(assign.debruijn), index);
+    let mut meta = find_with_id(&state.current, assign.meta_id).unwrap();
 
-    let current = state.current.meta.downgrade();
-    let mut new = state.current.clone();
-    let mut meta = find_with_id(current, new.meta.downgrade(), assign.meta_id).unwrap();
-
-    let mut i = 0;
-
-    while i < AUTOFILL_LIMIT {
-        if !refine(&mut new, meta, db) {
-            break;
-        }
-
-        if !state.autofill {
-            break;
-        }
-        
-        if let Some((found, found_db)) = find_autofill(new.meta.downgrade()) {
-            meta = found;
-            db = found_db;
-        } else {
-            break;
-        }
-
-        i += 1;
+    let mut frames = Vec::new();
+    for _ in 0..AUTOFILL_LIMIT {
+        let Some(frame) = refine(&mut state.current, meta, db) else { break };
+        frames.push(frame);
+        if !state.autofill { break }
+        let Some(found) = find_autofill(state.current.meta.downgrade()) else { break };
+        (meta, db) = found;
     }
-
-    let prev = mem::replace(&mut state.current, new);
-    state.redo.clear();
-    state.undo.push(prev);
-
+    record(&mut state, frames);
     Json(json!({}))
+}
+
+/// Record an action that assigned `frames`, parents first.
+fn record(state: &mut AppState, frames: Vec<W<Frame>>) {
+    if frames.is_empty() { return }
+    state.redo.clear();
+    state.undo.push(frames);
 }
 
 /// The leaf of `prover` whose component holds `meta`.
@@ -165,14 +158,15 @@ fn leaf(prover: &Prover, meta: &W<Meta>) -> Option<usize> {
     prover.leaves.iter().position(|f| f.borrow().component.unassigned.contains(meta))
 }
 
-/// Apply a user choice: assign `head` to `meta` in the leaf that holds it.
-fn refine(prover: &mut Prover, meta: W<Meta>, head: DeBruijnIndex) -> bool {
-    let Some(i) = leaf(prover, &meta) else { return false };
+/// Apply a user choice: assign `head` to `meta` in the leaf that holds it, returning that frame.
+/// If the choice is refused, nothing changes.
+fn refine(prover: &mut Prover, meta: W<Meta>, head: DeBruijnIndex) -> Option<W<Frame>> {
+    let i = leaf(prover, &meta)?;
     let mut frame = prover.leaves[i].clone();
-    frame.borrow_mut().component.next = MetaInfo::new(meta.clone());
-    frame.borrow_mut().initialize(1e4, 0.0);
     let linked = meta.borrow().gamma.sub_es(head.0).linked.unwrap();
-    let Some(Some(element)) = test(head, linked, meta) else { return false };
+    let element = test(head, linked, meta.clone())??;
+    frame.borrow_mut().component.next = MetaInfo::new(meta);
+    frame.borrow_mut().initialize(1e4, 0.0);
     let mut children = prover.assign(frame.clone(), element);
     prover.leaves.swap_remove(i);
     for child in children.iter_mut() {
@@ -181,27 +175,39 @@ fn refine(prover: &mut Prover, meta: W<Meta>, head: DeBruijnIndex) -> bool {
     }
     frame.borrow_mut().children = Some(children);
     prover.size += 1;
-    true
+    Some(frame)
 }
 
-/// Undo an assignment.
+/// Undo an action: take back its assignments, children first.
 async fn undo(State(state): State<Arc<Mutex<AppState>>>) -> Json<serde_json::Value> {
     let mut state = lock(&state);
-    
-    if let Some(prev) = state.undo.pop() {
-        let new = mem::replace(&mut state.current, prev);
-        state.redo.push(new);
+    let AppState { current, undo, redo, .. } = &mut *state;
+    if let Some(frames) = undo.pop() {
+        redo.push(frames.into_iter().rev().map(|mut frame| {
+            let children = frame.borrow_mut().children.take().unwrap();
+            current.leaves.retain(|leaf| !children.iter().any(|child| leaf.points_to(child)));
+            current.leaves.push(frame.clone());
+            current.size -= 1;
+            let (_, assignment, constraints) = frame.borrow_mut().component.next.meta.borrow_mut().unassign();
+            (frame, assignment, constraints, children)
+        }).collect());
     }
     Json(json!({}))
 }
 
-/// Redo an assignment.
+/// Redo an action: put back its assignments, parents first.
 async fn redo(State(state): State<Arc<Mutex<AppState>>>) -> Json<serde_json::Value> {
     let mut state = lock(&state);
-    
-    if let Some(prev) = state.redo.pop() {
-        let new = mem::replace(&mut state.current, prev);
-        state.undo.push(new);
+    let AppState { current, undo, redo, .. } = &mut *state;
+    if let Some(undone) = redo.pop() {
+        undo.push(undone.into_iter().rev().map(|(mut frame, assignment, constraints, children)| {
+            frame.borrow_mut().component.next.meta.borrow_mut().assign(assignment, constraints);
+            current.leaves.retain(|leaf| *leaf != frame);
+            current.leaves.extend(children.iter().map(S::downgrade));
+            frame.borrow_mut().children = Some(children);
+            current.size += 1;
+            frame
+        }).collect());
     }
     Json(json!({}))
 }
@@ -218,32 +224,31 @@ async fn reset(State(state): State<Arc<Mutex<AppState>>>) -> Json<serde_json::Va
 /// Attempt to complete the proof with Canonical.
 async fn canonical(State(state): State<Arc<Mutex<AppState>>>) -> Json<serde_json::Value> {
     let mut state = lock(&state);
-    let mut prover = state.current.clone();
-    while !prover.leaves.is_empty() {
-        if !solve(&mut prover, 0) { return Json(json!({})) }
-    }
-    let prev = mem::replace(&mut state.current, prover);
-    state.redo.clear();
-    state.undo.push(prev);
+    let mut frames = Vec::new();
+    while !state.current.leaves.is_empty() && solve(&mut state.current, 0, &mut frames) {}
+    record(&mut state, frames);
     Json(json!({}))
 }
 
 /// Attempt to complete the component of the selected metavariable with Canonical.
 async fn canonical1(State(state): State<Arc<Mutex<AppState>>>, Json(solve1) : Json<Solve1>) -> Json<serde_json::Value> {
     let mut state = lock(&state);
-    let current = state.current.meta.downgrade();
-    let mut prover = state.current.clone();
-    let meta = find_with_id(current, prover.meta.downgrade(), solve1.meta_id).unwrap();
-    if leaf(&prover, &meta).is_some_and(|i| solve(&mut prover, i)) {
-        let prev = mem::replace(&mut state.current, prover);
-        state.redo.clear();
-        state.undo.push(prev);
-    }
+    let meta = find_with_id(&state.current, solve1.meta_id).unwrap();
+    let i = leaf(&state.current, &meta).unwrap();
+    let mut frames = Vec::new();
+    solve(&mut state.current, i, &mut frames);
+    record(&mut state, frames);
     Json(json!({}))
 }
 
-/// Run Canonical for up to one second under leaf `i` of `prover`. If it fails, `prover` is spent.
-fn solve(prover: &mut Prover, i: usize) -> bool {
+/// List the frames under the solved `frame`, parents first.
+fn assigned(frame: W<Frame>, frames: &mut Vec<W<Frame>>) {
+    frames.push(frame.clone());
+    for child in frame.borrow().children.as_ref().unwrap() { assigned(child.downgrade(), frames) }
+}
+
+/// Run Canonical for up to one second under leaf `i` of `prover`, listing the frames of a solution in `frames`.
+fn solve(prover: &mut Prover, i: usize, frames: &mut Vec<W<Frame>>) -> bool {
     let run = Run::new(None);
     prover.run = run.clone();
     thread::spawn(move || {
@@ -252,32 +257,18 @@ fn solve(prover: &mut Prover, i: usize) -> bool {
     });
     let root = prover.search_root.clone();
     let mut leaves = prover.leaves.clone();
-    prover.search_root = leaves.swap_remove(i);
+    prover.search_root = leaves[i].clone();
     let solved = prover.prove(false);
+    if solved { assigned(leaves.swap_remove(i), frames) }
     prover.search_root = root;
     prover.leaves = leaves;
     solved
 }
 
-/// Find the selected metavariable in the corresponding position of the clone.
-fn find_with_id(meta: W<Meta>, copy: W<Meta>, id: usize) -> Option<W<Meta>> {
-    match &meta.borrow().assignment {
-        None => {
-            if (meta.borrow() as *const Meta as usize) == id {
-                Some(copy)
-            } else {
-                None
-            }
-        }
-        Some(assignment) => {
-            for (arg, copied) in assignment.args.iter().zip(&copy.borrow().assignment.as_ref()?.args) {
-                if let Some(found) = find_with_id(arg.downgrade(), copied.downgrade(), id) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-    }
+/// Find the unassigned metavariable with the given id.
+fn find_with_id(prover: &Prover, id: usize) -> Option<W<Meta>> {
+    prover.leaves.iter().flat_map(|f| f.borrow().component.unassigned.iter())
+        .find(|meta| meta.borrow() as *const Meta as usize == id).cloned()
 }
 
 /// If there exists a metavariable with a single domain element, 
