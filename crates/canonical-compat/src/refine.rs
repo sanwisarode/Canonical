@@ -10,13 +10,12 @@ use canonical_core::memory::*;
 use canonical_core::prover::Prover;
 use canonical_core::search::*;
 use canonical_core::stats::MetaInfo;
-use canonical_core::independence::split;
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-// use std::time::Duration;
-use std::mem;
-use canonical_core::independence::collect_unassigned;
+use std::time::Duration;
+use std::{mem, thread};
 
 /// HTML for the refinement interface.
 const HTML: &str = include_str!("../static/index.html");
@@ -92,29 +91,22 @@ async fn index() -> impl IntoResponse {
     Html(HTML)
 }
 
-/// Get the current term as HTML, and next metavariable.
+/// Get the current term as HTML, the next metavariable, and the metavariables of each component.
 async fn term(State(state): State<Arc<Mutex<AppState>>>) -> Json<serde_json::Value> {
     let state = lock(&state);
     let meta = state.current.meta.downgrade();
     let mut owned_linked = Vec::new();
     let term = IRSpine::from_body::<false>(Term { base: meta.clone(), es: meta.borrow().gamma.clone() }.whnf::<false, ()>(&mut owned_linked, &mut (), false), true);
-    let html = term.to_string();
 
-    let mut unassigned = Vec::new();
-    collect_unassigned(state.current.meta.downgrade(), &mut unassigned);
-    let components = split(&unassigned);
-    let next = components.first()
-        .map(|c| c.next.meta.borrow() as *const Meta as usize);
-    let components : Vec<Vec<String>> = components.iter().map(|c|
-        c.unassigned.iter().map(|m|
-            m.borrow().typ.as_ref().unwrap().0.borrow().name.clone()
-        ).collect()
-    ).collect();
-    let html = format!("{}\n\n{:?}", html, components);
+    let id = |meta: &W<Meta>| (meta.borrow() as *const Meta as usize).to_string();
+    let leaves = &state.current.leaves;
+    let next = leaves.first().map(|f| id(&f.borrow().component.next.meta));
+    let components: Vec<Vec<String>> = leaves.iter().map(|f| f.borrow().component.unassigned.iter().map(id).collect()).collect();
 
     return Json(json!({
-        "html": html,
+        "html": term.to_string(),
         "next": next,
+        "components": components,
         "undo": !state.undo.is_empty(),
         "redo": !state.redo.is_empty(),
         "autofill": state.autofill,
@@ -168,9 +160,14 @@ async fn assign(
     Json(json!({}))
 }
 
+/// The leaf of `prover` whose component holds `meta`.
+fn leaf(prover: &Prover, meta: &W<Meta>) -> Option<usize> {
+    prover.leaves.iter().position(|f| f.borrow().component.unassigned.contains(meta))
+}
+
 /// Apply a user choice: assign `head` to `meta` in the leaf that holds it.
 fn refine(prover: &mut Prover, meta: W<Meta>, head: DeBruijnIndex) -> bool {
-    let Some(i) = prover.leaves.iter().position(|f| f.borrow().component.unassigned.contains(&meta)) else { return false };
+    let Some(i) = leaf(prover, &meta) else { return false };
     let mut frame = prover.leaves[i].clone();
     frame.borrow_mut().component.next = MetaInfo::new(meta.clone());
     frame.borrow_mut().initialize(1e4, 0.0);
@@ -221,33 +218,45 @@ async fn reset(State(state): State<Arc<Mutex<AppState>>>) -> Json<serde_json::Va
 /// Attempt to complete the proof with Canonical.
 async fn canonical(State(state): State<Arc<Mutex<AppState>>>) -> Json<serde_json::Value> {
     let mut state = lock(&state);
-    let prover = state.current.clone();
-    let next_root = prover.meta.downgrade();
-    if let Some(term) = canonical_simple(prover, next_root) {
-        let prev = mem::replace(&mut state.current, term);
-        state.redo.clear();
-        state.undo.push(prev);
+    let mut prover = state.current.clone();
+    while !prover.leaves.is_empty() {
+        if !solve(&mut prover, 0) { return Json(json!({})) }
     }
+    let prev = mem::replace(&mut state.current, prover);
+    state.redo.clear();
+    state.undo.push(prev);
     Json(json!({}))
 }
 
-/// Attempt to complete only the specified subtree with Canonical.
+/// Attempt to complete the component of the selected metavariable with Canonical.
 async fn canonical1(State(state): State<Arc<Mutex<AppState>>>, Json(solve1) : Json<Solve1>) -> Json<serde_json::Value> {
     let mut state = lock(&state);
     let current = state.current.meta.downgrade();
-    let prover = state.current.clone();
-    let next_root = find_with_id(current, prover.meta.downgrade(), solve1.meta_id).unwrap();
-    if let Some(term) = canonical_simple(prover, next_root) {
-        let prev = mem::replace(&mut state.current, term);
+    let mut prover = state.current.clone();
+    let meta = find_with_id(current, prover.meta.downgrade(), solve1.meta_id).unwrap();
+    if leaf(&prover, &meta).is_some_and(|i| solve(&mut prover, i)) {
+        let prev = mem::replace(&mut state.current, prover);
         state.redo.clear();
         state.undo.push(prev);
     }
     Json(json!({}))
 }
 
-/// Run Canonical for up to one second below the existing assignments.
-fn canonical_simple(mut prover: Prover, next_root: W<Meta>) -> Option<Prover> {
-    if prover.complete(next_root) { Some(prover) } else { None }
+/// Run Canonical for up to one second under leaf `i` of `prover`. If it fails, `prover` is spent.
+fn solve(prover: &mut Prover, i: usize) -> bool {
+    let run = Run::new(None);
+    prover.run = run.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(1));
+        run.flag.store(false, Ordering::Relaxed);
+    });
+    let root = prover.search_root.clone();
+    let mut leaves = prover.leaves.clone();
+    prover.search_root = leaves.swap_remove(i);
+    let solved = prover.prove(false);
+    prover.search_root = root;
+    prover.leaves = leaves;
+    solved
 }
 
 /// Find the selected metavariable in the corresponding position of the clone.

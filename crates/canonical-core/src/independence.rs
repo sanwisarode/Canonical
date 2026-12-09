@@ -77,9 +77,9 @@ fn to_component(component: &Vec<W<Meta>>) -> Component {
 }
 
 /// Union metavariables whose assignments interact.
-/// With `EXPERIMENT` off, skip independence analysis and keep everything in one component.
+/// With `EXPERIMENT` on, skip independence analysis and keep everything in one component.
 pub fn split(unassigned: &[W<Meta>]) -> Vec<Component> {
-    if !EXPERIMENT.load(Ordering::Acquire) {
+    if EXPERIMENT.load(Ordering::Acquire) {
         if unassigned.is_empty() { return Vec::new() }
         return vec![to_component(&unassigned.to_vec())];
     }

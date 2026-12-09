@@ -220,6 +220,7 @@
             cursor: pointer;
         }
     </style>
+    <style id="components"></style>
 
     <script>
         var radios = [];
@@ -235,6 +236,11 @@
             const res = await fetch('/term', { method: 'POST' });
             const data = await res.json();
             document.getElementById("term").innerHTML = data.html;
+            // Shade the other metavariables in the component of the selected one.
+            document.getElementById("components").textContent = data.components.map(component => {
+                const ids = component.map(id => `[id="${id}"]`).join(',');
+                return `#term:has(:is(${ids}):checked) :is(${ids}):not(:checked) ~ .tooltip > .meta { filter: brightness(0.93); }`;
+            }).join('\n');
             if (data.next) {
                 document.getElementById(data.next.toString()).checked = true;
             }

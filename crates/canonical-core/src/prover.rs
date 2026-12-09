@@ -31,7 +31,7 @@ pub struct Prover {
     /// The root of the frame tree.
     root: S<Frame>,
     /// The frame whose subtree is searched: `leaves` holds the unassigned frames under it.
-    search_root: W<Frame>,
+    pub search_root: W<Frame>,
     /// Cleared to stop the search, from outside or by a solution.
     pub run: Arc<Run>,
     pub size: usize,
@@ -126,48 +126,6 @@ impl Prover {
             children.push(child);
         }
         return children;
-    }
-
-    pub fn complete(&mut self, next_root: W<Meta>) -> bool {
-        if next_root.borrow().assignment.is_some() { return true }
-
-        let Some(idx) = self.leaves.iter().position(|f| f.borrow().component.unassigned.contains(&next_root)) else { return false };
-        let mut orig = self.leaves[idx].clone();
-        orig.borrow_mut().component.next = MetaInfo::new(next_root.clone());
-        orig.borrow_mut().initialize(1e4, 0.0);
-
-        let component = Component { unassigned: vec![next_root.clone()], next: MetaInfo::new(next_root.clone()), meta_entropy: 0.0 };
-        let frame = S::new(Frame::new(component, None));
-        let saved_root = std::mem::replace(&mut self.search_root, frame.downgrade());
-        let saved_leaves = std::mem::take(&mut self.leaves);
-
-        let solved = self.prove(false);
-
-        self.search_root = saved_root;
-        self.leaves = saved_leaves;
-
-        if solved {
-            let mut siblings = orig.borrow().component.unassigned.clone();
-            siblings.retain(|m| *m != next_root);
-            let fuel = orig.borrow().fuel;
-            let extra = orig.borrow().extra_entropy;
-            let components = split(&siblings);
-            let sum: f64 = components.iter().map(|p| p.meta_entropy).sum();
-            let mut children = Vec::new();
-            self.leaves.remove(idx);
-            for component in components {
-                let entropy = extra + sum - component.meta_entropy;
-                let mut child = Frame::new(component, Some(orig.clone()));
-                child.initialize(fuel, entropy);
-                child.compute_domain();
-                let child = S::new(child);
-                self.leaves.push(child.downgrade());
-                children.push(child);
-            }
-            orig.clone().borrow_mut().children = Some(children);
-            self.size += 1;
-        }
-        solved
     }
 
     /// Gets the current (partial) term of the prover.
