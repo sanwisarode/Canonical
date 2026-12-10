@@ -19,6 +19,8 @@ pub struct Frame {
     fuel: f64,
     extra_entropy: f64,
     parent: Option<W<Frame>>,
+    /// The number of frames above this one.
+    depth: usize,
     unknown: bool,
 
     /// The owned children frames. This is `None` if the current frame is
@@ -34,7 +36,6 @@ pub struct Prover {
     pub search_root: W<Frame>,
     /// Cleared to stop the search, from outside or by a solution.
     pub run: Arc<Run>,
-    pub size: usize,
     pub leaves: Vec<W<Frame>>,
     decl: W<Decl>,
     _owned_linked: Vec<S<Linked>>
@@ -42,7 +43,8 @@ pub struct Prover {
 
 impl Frame {
     fn new(component: Component, parent: Option<W<Frame>>) -> Self {
-        Frame { total_weight: 0.0, component, fuel: 0.0, extra_entropy: 0.0, parent, domain: Vec::new(), stats: SearchInfo::new_branch(), children: None, unknown: false }
+        let depth = parent.as_ref().map_or(0, |parent| parent.borrow().depth + 1);
+        Frame { total_weight: 0.0, component, fuel: 0.0, extra_entropy: 0.0, parent, depth, domain: Vec::new(), stats: SearchInfo::new_branch(), children: None, unknown: false }
     }
 
     pub fn initialize(&mut self, fuel: f64, extra_entropy: f64) {
@@ -100,7 +102,7 @@ impl Prover {
         Prover {
             leaves: vec![root.downgrade()],
             search_root: root.downgrade(),
-            root, size: 0, run,
+            root, run,
             meta, decl, _owned_linked: owned_linked
         }
     }
@@ -138,18 +140,18 @@ impl Prover {
         reset();
         self.run.flag.store(true, Ordering::Relaxed);
         let mut root = self.search_root.clone();
-        let mut depth = 1e4;
+        let mut fuel = 1e4;
         // Iterative deepening.
         while self.run.get() {
-            let max_size = ((depth as f32).ln_1p()*4.0) as usize;
-            if verbose { println!("entropy (log): {}", (depth as f32).ln_1p()); }
+            let max_depth = ((fuel as f32).ln_1p()*4.0) as usize;
+            if verbose { println!("entropy (log): {}", (fuel as f32).ln_1p()); }
             self.leaves = vec![root.clone()];
             root.borrow_mut().unknown = false;
-            root.borrow_mut().initialize(depth, 0.0);
+            root.borrow_mut().initialize(fuel, 0.0);
             root.borrow_mut().compute_domain();
-            if self.dfs(max_size) { return true }
+            if self.dfs(max_depth) { return true }
             if !root.borrow().unknown { break } // Exhausted: there is no term at any depth.
-            depth *= 3.0;
+            fuel *= 3.0;
 
             // Update the global statistics maps.
             META_MAP.store(Arc::new(META_CONTROL.probe_tls()));
@@ -190,14 +192,16 @@ impl Prover {
             frame.stats.add_branch(&stats);
             frame.children = None;
             self.leaves.push(parent);
-            self.size -= 1;
         }
     }
 
-    fn parallelize(&self, frame: &Frame) -> bool {
+    /// Fork the rest of `frame`'s domain if it has a factor of 1e6 in fuel to spare,
+    /// or once the elements tried so far have taken many steps.
+    fn parallelize(&self, frame: &Frame, max_depth: usize) -> bool {
         // return false;
-        return NUM_JOBS.load(Ordering::Relaxed) < 100 && frame.domain.len() > 2 &&
-            frame.fuel/1000000.0 < frame.component.meta_entropy + frame.extra_entropy;
+        let jobs = NUM_JOBS.load(Ordering::Relaxed);
+        let rich = frame.depth + 4 < max_depth && frame.fuel > 1e6 * (frame.component.meta_entropy + frame.extra_entropy);
+        jobs < 100 && frame.domain.len() > 2 && (rich || frame.stats.steps as usize > 100 * (jobs + 1))
     }
 
     /// Assign `element`, or record it as cut off if a child component exceeds its fuel.
@@ -213,7 +217,7 @@ impl Prover {
     }
 
     /// Search each element of `frame`'s domain in its own prover, and join the first solution.
-    fn parallel_step(&mut self, mut frame: W<Frame>, max_size: usize) -> bool {
+    fn parallel_step(&mut self, mut frame: W<Frame>, max_depth: usize) -> bool {
         // A solution clears `run`, which stops the other provers.
         let run = Run::new(Some(self.run.clone()));
         let mut provers = Vec::new();
@@ -227,8 +231,11 @@ impl Prover {
         }
 
         NUM_JOBS.fetch_add(provers.len(), Ordering::Relaxed);
-        let solved: Vec<bool> = provers.par_iter_mut().map(|prover| prover.dfs(max_size)).collect();
-        NUM_JOBS.fetch_sub(provers.len(), Ordering::Relaxed);
+        let solved: Vec<bool> = provers.par_iter_mut().map(|prover| {
+            let solved = prover.dfs(max_depth);
+            NUM_JOBS.fetch_sub(1, Ordering::Relaxed);
+            solved
+        }).collect();
 
         for (prover, solved) in provers.iter().zip(&solved) {
             // The one prover that solved is joined intact. The others have backtracked.
@@ -245,15 +252,14 @@ impl Prover {
     }
 
     /// Try the next element of `frame`, which is off `leaves`. False once it is exhausted.
-    fn step(&mut self, mut frame: W<Frame>, max_size: usize) -> bool {
-        if self.size >= max_size { frame.borrow_mut().unknown = true; return false }
-        if self.parallelize(frame.borrow()) { return self.parallel_step(frame, max_size) }
+    fn step(&mut self, mut frame: W<Frame>, max_depth: usize) -> bool {
+        if frame.borrow().depth >= max_depth { frame.borrow_mut().unknown = true; return false }
+        if self.parallelize(frame.borrow(), max_depth) { return self.parallel_step(frame, max_depth) }
         let Some(element) = frame.borrow_mut().domain.pop() else { return false };
         let Some(mut children) = self.try_assign(frame.clone(), element) else {
             self.leaves.push(frame);
             return true;
         };
-        self.size += 1;
         for child in children.iter_mut() {
             child.borrow_mut().compute_domain();
             self.leaves.push(child.downgrade());
@@ -263,19 +269,20 @@ impl Prover {
     }
 
 
-    //Selecting component based on margin = fuel - (component.meta_entropy + extra_entropy)
+    /// Select the component closest to failure: the one whose entropy is the largest share
+    /// of the fuel it has once its siblings are paid.
     fn select_leaf(&self) -> Option<usize> {
         for (i, frame) in self.leaves.iter().enumerate() {
             if frame.borrow().component.next.has_rigid_equation { return Some(i); }
         }
 
         let mut best = None;
-        let mut best_margin = f64::INFINITY;
+        let mut best_share = f64::NEG_INFINITY;
         for (i, frame) in self.leaves.iter().enumerate() {
             let frame = frame.borrow();
-            let margin = frame.fuel - (frame.component.meta_entropy + frame.extra_entropy);
-            if margin < best_margin {
-                best_margin = margin;
+            let share = frame.component.meta_entropy / (frame.fuel - frame.extra_entropy);
+            if share > best_share {
+                best_share = share;
                 best = Some(i);
             }
         }
@@ -284,7 +291,7 @@ impl Prover {
 
     /// Search under `search_root`. True for the first prover to solve, which clears the flag of `run`.
     /// Otherwise `search_root` is left unassigned.
-    fn dfs(&mut self, max_size: usize) -> bool {
+    fn dfs(&mut self, max_depth: usize) -> bool {
         while self.run.get() {
             STEP_COUNT.fetch_add(1, Ordering::Relaxed);
             let Some(index) = self.select_leaf() else {
@@ -294,7 +301,7 @@ impl Prover {
             };
 
             let frame = self.leaves.swap_remove(index);
-            if !self.step(frame.clone(), max_size) { 
+            if !self.step(frame.clone(), max_depth) { 
                 if frame == self.search_root { return false }
                 frame.borrow().log();
                 let mut parent = frame.borrow().parent.clone().unwrap();
@@ -360,7 +367,6 @@ impl Prover {
             self.replay(child.downgrade(), orig_child.downgrade(), search_root);
         }
         new_frame.borrow_mut().children = Some(children);
-        self.size += 1;
     }
 
     /// A copy on fresh memory that searches under the copy of `search_root`.

@@ -174,7 +174,6 @@ fn refine(prover: &mut Prover, meta: W<Meta>, head: DeBruijnIndex) -> Option<W<F
         prover.leaves.push(child.downgrade());
     }
     frame.borrow_mut().children = Some(children);
-    prover.size += 1;
     Some(frame)
 }
 
@@ -187,7 +186,6 @@ async fn undo(State(state): State<Arc<Mutex<AppState>>>) -> Json<serde_json::Val
             let children = frame.borrow_mut().children.take().unwrap();
             current.leaves.retain(|leaf| !children.iter().any(|child| leaf.points_to(child)));
             current.leaves.push(frame.clone());
-            current.size -= 1;
             let (_, assignment, constraints) = frame.borrow_mut().component.next.meta.borrow_mut().unassign();
             (frame, assignment, constraints, children)
         }).collect());
@@ -205,7 +203,6 @@ async fn redo(State(state): State<Arc<Mutex<AppState>>>) -> Json<serde_json::Val
             current.leaves.retain(|leaf| *leaf != frame);
             current.leaves.extend(children.iter().map(S::downgrade));
             frame.borrow_mut().children = Some(children);
-            current.size += 1;
             frame
         }).collect());
     }
