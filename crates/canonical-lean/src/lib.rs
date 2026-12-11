@@ -8,6 +8,7 @@ use std::thread;
 use std::time::Duration;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
+use std::ops::ControlFlow;
 use std::sync::{Mutex, Arc, Condvar};
 use std::sync::TryLockError;
 use once_cell::sync::Lazy;
@@ -462,9 +463,15 @@ pub unsafe extern "C" fn canonical(decl: *const LeanDecl, timeout: u64, count: u
         let start = SystemTime::now();
 
         let worker = thread::spawn(move || {
-            let terms = prover.prove::<IRExpr>(count, false);
+            let solutions = prover.prove(count, false);
             tx.send(()).unwrap();
-            (terms, prover.stats())
+            let mut found = Vec::new();
+            let root = prover.search_root.clone();
+            let _ = prover.restore(&mut vec![root], &mut vec![solutions], &mut |prover| {
+                found.push(IRExpr::from(&*prover));
+                if found.len() < count { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+            });
+            (found, prover.stats())
         });
 
         let _ = rx.recv_timeout(Duration::from_secs(timeout));

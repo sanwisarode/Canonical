@@ -5,6 +5,7 @@ use crate::stats::*;
 use rayon::prelude::*;
 use std::sync::atomic::{Ordering, AtomicUsize};
 use std::sync::Arc;
+use std::ops::ControlFlow;
 // use std::time::{Duration, Instant};
 use crate::independence::{split, Component};
 
@@ -22,16 +23,37 @@ pub struct Frame {
     /// The number of frames above this one.
     depth: usize,
     unknown: bool,
+    /// The solutions of the elements tried so far.
+    solutions: Vec<Solution>,
 
     /// The owned children frames. This is `None` if the current frame is
     /// unassigned.
     pub children: Option<Vec<S<Frame>>>
 }
 
+/// The solutions of one element of a frame: any choice of a solution for each child.
+pub struct Solution {
+    element: (Assignment, Vec<Box<dyn Constraint>>, AssignmentInfo),
+    children: Vec<Vec<Solution>>
+}
+
+impl Solution {
+    /// The number of terms: a choice among the solutions of each child.
+    fn terms(&self) -> usize {
+        let mut terms = 1;
+        for solutions in &self.children {
+            let mut choices = 0;
+            for solution in solutions { choices += solution.terms() }
+            terms *= choices;
+        }
+        terms
+    }
+}
+
 /// How a search under `search_root` ended.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Outcome {
-    /// No leaf remains: the solution is in place.
+    /// No leaf remains: every frame is assigned, or exhausted with solutions.
     Solved,
     /// Every element was tried: `unknown` tells whether fuel cut any off.
     Exhausted,
@@ -56,7 +78,7 @@ pub struct Prover {
 impl Frame {
     fn new(component: Component, parent: Option<W<Frame>>) -> Self {
         let depth = parent.as_ref().map_or(0, |parent| parent.borrow().depth + 1);
-        Frame { total_weight: 0.0, component, fuel: 0.0, extra_entropy: 0.0, parent, depth, domain: Vec::new(), stats: SearchInfo::new_branch(), children: None, unknown: false }
+        Frame { total_weight: 0.0, component, fuel: 0.0, extra_entropy: 0.0, parent, depth, domain: Vec::new(), stats: SearchInfo::new_branch(), children: None, unknown: false, solutions: Vec::new() }
     }
 
     pub fn initialize(&mut self, fuel: f64, extra_entropy: f64) {
@@ -86,6 +108,18 @@ impl Frame {
         let meta = self.component.next.meta.clone();
         let linked = meta.borrow().gamma.sub_es(head.0).linked.unwrap();
         test(head, linked, meta).unwrap().unwrap()
+    }
+
+    /// The number of terms found: those of `solutions`, and those of the element assigned.
+    fn terms(&self) -> usize {
+        let mut terms = 0;
+        for solution in &self.solutions { terms += solution.terms() }
+        if let Some(children) = &self.children {
+            let mut assigned = 1;
+            for child in children { assigned *= child.borrow().terms() }
+            terms += assigned;
+        }
+        terms
     }
 
     fn prune(&self) -> bool {
@@ -160,40 +194,76 @@ impl Prover {
         let mut root = self.search_root.clone();
         self.leaves = vec![root.clone()];
         root.borrow_mut().unknown = false;
+        root.borrow_mut().solutions.clear();
         root.borrow_mut().initialize(fuel, 0.0);
         root.borrow_mut().compute_domain();
     }
 
-    /// Search under `search_root` by iterative deepening for `count` solutions.
-    pub fn prove<T: for<'a> From<&'a Prover>>(&mut self, count: usize, verbose: bool) -> Vec<T> {
+    /// Search under `search_root` by iterative deepening for solutions with `count` terms.
+    /// `search_root` is left unassigned and off `leaves`: `restore` assigns the terms.
+    pub fn prove(&mut self, count: usize, verbose: bool) -> Vec<Solution> {
         reset();
         self.run.flag.store(true, Ordering::Relaxed);
         let mut fuel = 1e4;
-        let mut previous = Vec::new();
-        let mut current = Vec::new();
+        let mut root = self.search_root.clone();
+        // The solutions of the previous round.
+        let mut solutions = Vec::new();
+        let mut terms = 0;
         self.round(fuel, verbose);
         loop {
             match self.dfs(((fuel as f32).ln_1p()*4.0) as usize) {
-                Outcome::Solved => {
-                    current.push(T::from(&*self));
-                    if current.len() == count { return current }
+                // Too few terms: search the rest of a completed frame's domain.
+                Outcome::Solved if root.borrow().terms() < count => {
                     let frame = self.completed.pop().unwrap();
                     self.backtrack(frame);
                 }
                 // Cut off by fuel: begin the next round.
-                Outcome::Exhausted if self.search_root.borrow().unknown => {
-                    previous = current;
-                    current = Vec::new();
+                Outcome::Exhausted if root.borrow().unknown => {
+                    terms = root.borrow().terms();
+                    solutions = root.borrow_mut().solutions.drain(..).collect();
                     fuel *= 3.0;
                     // Update the global statistics maps.
                     META_MAP.store(Arc::new(META_CONTROL.probe_tls()));
                     ASSIGNMENT_MAP.store(Arc::new(ASSIGNMENT_CONTROL.probe_tls()));
                     self.round(fuel, verbose);
                 }
-                // Interrupted, or exhausted: there is no further term at any depth.
-                _ => return if current.len() > previous.len() { current } else { previous }
+                // Enough terms, interrupted, or exhausted: there is no further term at any depth.
+                _ => break
             }
         }
+        // Record the solutions in place, and return those of the round with more terms.
+        self.backtrack(root.clone());
+        self.leaves.clear();
+        if root.borrow().terms() >= terms { solutions = root.borrow_mut().solutions.drain(..).collect() }
+        solutions
+    }
+
+    /// Assign each term of `solutions`, one list for each of the unassigned `frames`,
+    /// until `done` breaks on one: that term stays assigned. Otherwise both are as they were.
+    pub fn restore(&mut self, frames: &mut Vec<W<Frame>>, solutions: &mut Vec<Vec<Solution>>, done: &mut dyn FnMut(&mut Prover) -> ControlFlow<()>) -> ControlFlow<()> {
+        let (Some(mut frame), Some(first)) = (frames.pop(), solutions.pop()) else { return done(self) };
+        let rest = frames.len();
+        let mut tried = Vec::new();
+        for Solution { element: (assn, constraints, info), children } in first {
+            frame.borrow_mut().component.next = MetaInfo::new(info.meta.clone());
+            let assigned = self.assign(frame.clone(), assn, constraints, &info);
+            // The children of this element are assigned before the frames that remain.
+            for child in &assigned { frames.push(child.downgrade()) }
+            solutions.extend(children);
+            if assigned.is_empty() { self.completed.push(frame.clone()) }
+            frame.borrow_mut().children = Some(assigned);
+            self.restore(frames, solutions, done)?;
+            // Take the element back, with its children.
+            frames.truncate(rest);
+            let children = solutions.split_off(rest);
+            self.completed.retain(|f| *f != frame);
+            frame.borrow_mut().children = None;
+            let (_, assn, constraints) = info.meta.clone().borrow_mut().unassign();
+            tried.push(Solution { element: (assn, constraints, info), children });
+        }
+        frames.push(frame);
+        solutions.push(tried);
+        ControlFlow::Continue(())
     }
 
     pub fn stats(&mut self) -> SearchInfo {
@@ -207,8 +277,10 @@ impl Prover {
         // 2) frame.parent is unassigned and added back to self.leaves
         let frame = parent.borrow_mut();
         if let Some(children) = &frame.children {
+            let mut solutions = Vec::new();
             for child in children {
                 self.backtrack(child.downgrade());
+                solutions.push(child.downgrade().borrow_mut().solutions.drain(..).collect::<Vec<_>>());
                 child.downgrade().borrow_mut().component.next.meta.borrow_mut().stats
                     .add_branch(&child.downgrade().borrow().stats);
 
@@ -224,7 +296,12 @@ impl Prover {
                 }
             }
 
-            let (stats, ..) = frame.component.next.meta.borrow_mut().unassign();
+            let info = AssignmentInfo::new(frame.component.next.meta.clone());
+            let (stats, assn, constraints) = frame.component.next.meta.borrow_mut().unassign();
+            // The element is solved by any choice of a solution for each child.
+            if solutions.iter().all(|solutions| !solutions.is_empty()) {
+                frame.solutions.push(Solution { element: (assn, constraints, info), children: solutions });
+            }
             frame.stats.add_branch(&stats);
             frame.children = None;
             self.completed.retain(|f| *f != parent);
@@ -285,17 +362,18 @@ impl Prover {
             outcome
         }).collect();
 
-        for ((prover, outcome), element) in provers.iter().zip(outcomes).zip(elements) {
-            let root = prover.search_root.borrow();
-            match outcome {
-                Outcome::Solved => self.replay(frame.clone(), prover.search_root.clone(), None),
+        for (i, element) in elements.into_iter().enumerate() {
+            let root = provers[i].search_root.borrow();
+            match outcomes[i] {
+                Outcome::Solved => self.replay(frame.clone(), provers[i].search_root.clone(), None),
                 Outcome::Exhausted => frame.borrow_mut().unknown |= root.unknown,
                 Outcome::Interrupted => frame.borrow_mut().domain.push(element)
             }
             frame.borrow_mut().stats.add_branch(&root.stats);
             // Each prover began the metavariables of `frame` at zero.
-            for (meta, copy) in frame.borrow().component.unassigned.iter().zip(&root.component.unassigned) {
-                meta.clone().borrow_mut().stats.add_branch(&copy.borrow().stats);
+            for j in 0..root.component.unassigned.len() {
+                let mut meta = frame.borrow().component.unassigned[j].clone();
+                meta.borrow_mut().stats.add_branch(&root.component.unassigned[j].borrow().stats);
             }
         }
         if frame.borrow().children.is_none() { self.leaves.push(frame) }
@@ -352,7 +430,11 @@ impl Prover {
                 frame.borrow().log();
                 let mut parent = frame.borrow().parent.clone().unwrap();
                 parent.borrow_mut().unknown |= frame.borrow().unknown;
-                self.backtrack(parent);
+                // The parent's element is done once a child has no solution, or every child is exhausted.
+                if frame.borrow().solutions.is_empty() || parent.borrow().children.as_ref().unwrap().iter()
+                    .all(|child| child.borrow().children.is_none() && child.borrow().domain.is_empty()) {
+                    self.backtrack(parent);
+                }
             }
         }
         self.backtrack(self.search_root.clone());
@@ -406,17 +488,18 @@ impl Prover {
         // of the assignment keep their statistics.
         if search_root.is_none() {
             new_frame.borrow_mut().unknown |= orig_frame.borrow().unknown;
-            for (child, orig_child) in children.iter().zip(orig_children) {
-                child.downgrade().borrow_mut().stats = orig_child.borrow().stats.clone();
+            for i in 0..children.len() {
+                children[i].downgrade().borrow_mut().stats = orig_children[i].borrow().stats.clone();
             }
-            for (arg, orig_arg) in meta.borrow().assignment.as_ref().unwrap().args.iter()
-                .zip(&orig_meta.borrow().assignment.as_ref().unwrap().args) {
-                arg.downgrade().borrow_mut().stats = orig_arg.borrow().stats.clone();
+            let args = &meta.borrow().assignment.as_ref().unwrap().args;
+            let orig_args = &orig_meta.borrow().assignment.as_ref().unwrap().args;
+            for i in 0..args.len() {
+                args[i].downgrade().borrow_mut().stats = orig_args[i].borrow().stats.clone();
             }
             if children.is_empty() { self.completed.push(new_frame.clone()) }
         }
-        for (child, orig_child) in children.iter().zip(orig_children) {
-            self.replay(child.downgrade(), orig_child.downgrade(), search_root);
+        for i in 0..children.len() {
+            self.replay(children[i].downgrade(), orig_children[i].downgrade(), search_root);
         }
         new_frame.borrow_mut().children = Some(children);
     }

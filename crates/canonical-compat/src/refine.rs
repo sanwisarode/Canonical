@@ -16,6 +16,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use std::thread;
+use std::ops::ControlFlow;
 
 /// HTML for the refinement interface.
 const HTML: &str = include_str!("../static/index.html");
@@ -258,7 +259,9 @@ fn solve(prover: &mut Prover, i: usize, frames: &mut Vec<W<Frame>>) -> bool {
     let root = prover.search_root.clone();
     let mut leaves = prover.leaves.clone();
     prover.search_root = leaves[i].clone();
-    let solved = !prover.prove::<IRExpr>(1, false).is_empty();
+    let solutions = prover.prove(1, false);
+    // Put the first term in place.
+    let solved = prover.restore(&mut vec![leaves[i].clone()], &mut vec![solutions], &mut |_| ControlFlow::Break(())).is_break();
     if solved { assigned(leaves.swap_remove(i), frames) }
     prover.search_root = root;
     prover.leaves = leaves;
