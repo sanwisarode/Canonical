@@ -2,6 +2,7 @@ use canonical_core::core::*;
 use canonical_core::memory::{S, W};
 use canonical_core::ai::Tokenization;
 use canonical_core::search::test;
+use canonical_core::prover::Prover;
 use canonical_core::compiler::compile;
 use canonical_core::heuristic::reset_weights;
 use std::fmt;
@@ -369,6 +370,14 @@ impl IRExpr {
         let goal_rules = term.base.borrow().typ.as_ref().map(|typ| get_rules(&typ.codomain())).unwrap_or_default();
         // TODO special WHNF that does not get stuck and does not unfold definitions
         IRExpr { params, lets, spine: IRSpine::from_body::<RULES>(term.whnf::<RULES, ()>(&mut owned_linked, &mut (), false), html), goal_rules }
+    }
+}
+
+impl From<&Prover> for IRExpr {
+    fn from(prover: &Prover) -> IRExpr {
+        let term = prover.get_term();
+        let bindings = term.base.borrow().gamma.linked.as_ref().unwrap().borrow().node.bindings.clone();
+        IRExpr::from_lambda::<false>(term, bindings, false)
     }
 }
 

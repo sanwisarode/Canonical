@@ -258,7 +258,7 @@ fn solve(prover: &mut Prover, i: usize, frames: &mut Vec<W<Frame>>) -> bool {
     let root = prover.search_root.clone();
     let mut leaves = prover.leaves.clone();
     prover.search_root = leaves[i].clone();
-    let solved = prover.prove(false);
+    let solved = !prover.prove::<IRExpr>(1, false).is_empty();
     if solved { assigned(leaves.swap_remove(i), frames) }
     prover.search_root = root;
     prover.leaves = leaves;

@@ -28,13 +28,23 @@ pub struct Frame {
     pub children: Option<Vec<S<Frame>>>
 }
 
+/// How a search under `search_root` ended.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Outcome {
+    /// No leaf remains: the solution is in place.
+    Solved,
+    /// Every element was tried: `unknown` tells whether fuel cut any off.
+    Exhausted,
+    /// `run` was cleared: `search_root` is left unassigned.
+    Interrupted
+}
+
 pub struct Prover {
     pub meta: S<Meta>,
     /// The root of the frame tree.
     root: S<Frame>,
     /// The frame whose subtree is searched: `leaves` holds the unassigned frames under it.
     pub search_root: W<Frame>,
-    /// Cleared to stop the search, from outside or by a solution.
     pub run: Arc<Run>,
     pub leaves: Vec<W<Frame>>,
     /// The assigned frames under `search_root` without children.
@@ -69,6 +79,13 @@ impl Frame {
         domain.reverse();
         self.total_weight = total_weight;
         self.domain = domain;
+    }
+
+    /// Construct the element of the domain with this `head`.
+    fn element(&self, head: DeBruijnIndex) -> (Assignment, Vec<Box<dyn Constraint>>, AssignmentInfo) {
+        let meta = self.component.next.meta.clone();
+        let linked = meta.borrow().gamma.sub_es(head.0).linked.unwrap();
+        test(head, linked, meta).unwrap().unwrap()
     }
 
     fn prune(&self) -> bool {
@@ -138,29 +155,46 @@ impl Prover {
         Term { base: self.meta.downgrade(), es: self.meta.borrow().gamma.clone() }
     }
 
-    /// Search under `search_root` by iterative deepening.
-    pub fn prove(&mut self, verbose: bool) -> bool {
+    /// Begin a round of iterative deepening: `search_root` is the only leaf, with `fuel`.
+    fn round(&mut self, fuel: f64, verbose: bool) {
+        if verbose { println!("entropy (log): {}", (fuel as f32).ln_1p()); }
+        let mut root = self.search_root.clone();
+        self.leaves = vec![root.clone()];
+        root.borrow_mut().unknown = false;
+        root.borrow_mut().initialize(fuel, 0.0);
+        root.borrow_mut().compute_domain();
+    }
+
+    /// Search under `search_root` by iterative deepening for `count` solutions.
+    pub fn prove<T: for<'a> From<&'a Prover>>(&mut self, count: usize, verbose: bool) -> Vec<T> {
         reset();
         self.run.flag.store(true, Ordering::Relaxed);
-        let mut root = self.search_root.clone();
         let mut fuel = 1e4;
-        // Iterative deepening.
-        while self.run.get() {
-            let max_depth = ((fuel as f32).ln_1p()*4.0) as usize;
-            if verbose { println!("entropy (log): {}", (fuel as f32).ln_1p()); }
-            self.leaves = vec![root.clone()];
-            root.borrow_mut().unknown = false;
-            root.borrow_mut().initialize(fuel, 0.0);
-            root.borrow_mut().compute_domain();
-            if self.dfs(max_depth) { return true }
-            if !root.borrow().unknown { break } // Exhausted: there is no term at any depth.
-            fuel *= 3.0;
-
-            // Update the global statistics maps.
-            META_MAP.store(Arc::new(META_CONTROL.probe_tls()));
-            ASSIGNMENT_MAP.store(Arc::new(ASSIGNMENT_CONTROL.probe_tls()));
+        let mut previous = Vec::new();
+        let mut current = Vec::new();
+        self.round(fuel, verbose);
+        loop {
+            match self.dfs(((fuel as f32).ln_1p()*4.0) as usize) {
+                Outcome::Solved => {
+                    current.push(T::from(&*self));
+                    if current.len() == count { return current }
+                    let frame = self.completed.pop().unwrap();
+                    self.backtrack(frame);
+                }
+                // Cut off by fuel: begin the next round.
+                Outcome::Exhausted if self.search_root.borrow().unknown => {
+                    previous = current;
+                    current = Vec::new();
+                    fuel *= 3.0;
+                    // Update the global statistics maps.
+                    META_MAP.store(Arc::new(META_CONTROL.probe_tls()));
+                    ASSIGNMENT_MAP.store(Arc::new(ASSIGNMENT_CONTROL.probe_tls()));
+                    self.round(fuel, verbose);
+                }
+                // Interrupted, or exhausted: there is no further term at any depth.
+                _ => return if current.len() > previous.len() { current } else { previous }
+            }
         }
-        false
     }
 
     pub fn stats(&mut self) -> SearchInfo {
@@ -221,44 +255,46 @@ impl Prover {
     }
 
     /// Search each element of `frame`'s domain in its own prover, and join the first solution.
-    fn parallel_step(&mut self, mut frame: W<Frame>, max_depth: usize) -> bool {
-        // A solution clears `run`, which stops the other provers.
+    /// Unsolved, `frame` goes back on `leaves` with the elements of interrupted provers.
+    fn parallel_step(&mut self, mut frame: W<Frame>, max_depth: usize) {
+        // The first prover to solve clears `run`, which stops the others.
         let run = Run::new(Some(self.run.clone()));
         let mut provers = Vec::new();
+        let mut elements = Vec::new();
         while let Some(element) = frame.clone().borrow_mut().domain.pop() {
-            if let Some(children) = self.try_assign(frame.clone(), element) {
-                frame.borrow_mut().children = Some(children);
-                provers.push(self.fork(&frame, run.clone()));
-                frame.borrow_mut().children = None;
-                frame.borrow_mut().component.next.meta.borrow_mut().unassign();
-            }
+            provers.push(self.fork(&frame, element.0.head, run.clone()));
+            elements.push(element);
         }
 
         NUM_JOBS.fetch_add(provers.len(), Ordering::Relaxed);
-        let solved: Vec<bool> = provers.par_iter_mut().map(|prover| {
-            let solved = prover.dfs(max_depth);
+        let outcomes: Vec<Outcome> = provers.par_iter_mut().map(|prover| {
+            let mut outcome = prover.dfs(max_depth);
+            // A prover that solves after the first was interrupted like the rest.
+            if outcome == Outcome::Solved && !run.flag.swap(false, Ordering::Relaxed) { outcome = Outcome::Interrupted }
             NUM_JOBS.fetch_sub(1, Ordering::Relaxed);
-            solved
+            outcome
         }).collect();
 
-        for (prover, solved) in provers.iter().zip(&solved) {
-            // The one prover that solved is joined intact. The others have backtracked.
-            if *solved { self.replay(frame.clone(), prover.search_root.clone(), None); }
+        for ((prover, outcome), element) in provers.iter().zip(outcomes).zip(elements) {
             let root = prover.search_root.borrow();
-            frame.borrow_mut().unknown |= root.unknown;
+            match outcome {
+                Outcome::Solved => self.replay(frame.clone(), prover.search_root.clone(), None),
+                Outcome::Exhausted => frame.borrow_mut().unknown |= root.unknown,
+                Outcome::Interrupted => frame.borrow_mut().domain.push(element)
+            }
             frame.borrow_mut().stats.add_branch(&root.stats);
             // Each prover began the metavariables of `frame` at zero.
             for (meta, copy) in frame.borrow().component.unassigned.iter().zip(&root.component.unassigned) {
                 meta.clone().borrow_mut().stats.add_branch(&copy.borrow().stats);
             }
         }
-        solved.contains(&true)
+        if frame.borrow().children.is_none() { self.leaves.push(frame) }
     }
 
     /// Try the next element of `frame`, which is off `leaves`. False once it is exhausted.
     fn step(&mut self, mut frame: W<Frame>, max_depth: usize) -> bool {
         if frame.borrow().depth >= max_depth { frame.borrow_mut().unknown = true; return false }
-        if self.parallelize(frame.borrow(), max_depth) { return self.parallel_step(frame, max_depth) }
+        if self.parallelize(frame.borrow(), max_depth) { self.parallel_step(frame, max_depth); return true }
         let Some(element) = frame.borrow_mut().domain.pop() else { return false };
         let Some(mut children) = self.try_assign(frame.clone(), element) else {
             self.leaves.push(frame);
@@ -294,30 +330,23 @@ impl Prover {
         best
     }
 
-    /// Search under `search_root`. True for the first prover to solve, which clears the flag of `run`.
-    /// Otherwise `search_root` is left unassigned.
-    fn dfs(&mut self, max_depth: usize) -> bool {
+    /// Search under `search_root`.
+    fn dfs(&mut self, max_depth: usize) -> Outcome {
         while self.run.get() {
             STEP_COUNT.fetch_add(1, Ordering::Relaxed);
-            let Some(index) = self.select_leaf() else {
-                // Solved: true only for the first prover to clear `run`.
-                if self.run.flag.swap(false, Ordering::Relaxed) { return true }
-                break
-            };
+            let Some(index) = self.select_leaf() else { return Outcome::Solved };
 
             let frame = self.leaves.swap_remove(index);
             if !self.step(frame.clone(), max_depth) { 
-                if frame == self.search_root { return false }
+                if frame == self.search_root { return Outcome::Exhausted }
                 frame.borrow().log();
                 let mut parent = frame.borrow().parent.clone().unwrap();
                 parent.borrow_mut().unknown |= frame.borrow().unknown;
                 self.backtrack(parent);
             }
         }
-        // Interrupted, or solved too late: the search under `search_root` is given up.
-        self.search_root.borrow_mut().unknown = true;
         self.backtrack(self.search_root.clone());
-        false
+        Outcome::Interrupted
     }
 }
 
@@ -344,22 +373,26 @@ impl Prover {
 
         // An unassigned frame is a frontier leaf: nothing to replay.
         let Some(orig_children) = &orig_frame.borrow().children else {
-            if search_root.is_none() {
-                new_frame.borrow_mut().compute_domain();
-                self.leaves.push(new_frame);
-            }
+            if search_root.is_none() { self.leaves.push(new_frame) }
             return
         };
 
         // Reconstruct the element this frame assigned, on the fresh metavariable.
-        let db: DeBruijnIndex = orig_meta.borrow().assignment.as_ref().unwrap().head.clone();
-        let linked = meta.borrow().gamma.sub_es(db.0).linked.unwrap();
-        let element = test(db, linked, meta.clone()).unwrap().unwrap();
+        let element = new_frame.borrow().element(orig_meta.borrow().assignment.as_ref().unwrap().head);
+        // Under the search root, so are the elements left in its domain, while it is unassigned.
+        if search_root.is_none() {
+            for (assignment, ..) in &orig_frame.borrow().domain {
+                let element = new_frame.borrow().element(assignment.head);
+                new_frame.borrow_mut().domain.push(element);
+            }
+        }
 
         // Replay the assignment: `split` yields the child frames in the original order.
         let children = self.assign(new_frame.clone(), element);
-        // Under the search root, the frames and metavariables of the assignment keep their statistics.
+        // Under the search root, the frame keeps its cutoff, and the frames and metavariables
+        // of the assignment keep their statistics.
         if search_root.is_none() {
+            new_frame.borrow_mut().unknown |= orig_frame.borrow().unknown;
             for (child, orig_child) in children.iter().zip(orig_children) {
                 child.downgrade().borrow_mut().stats = orig_child.borrow().stats.clone();
             }
@@ -367,19 +400,22 @@ impl Prover {
                 .zip(&orig_meta.borrow().assignment.as_ref().unwrap().args) {
                 arg.downgrade().borrow_mut().stats = orig_arg.borrow().stats.clone();
             }
+            if children.is_empty() { self.completed.push(new_frame.clone()) }
         }
         for (child, orig_child) in children.iter().zip(orig_children) {
             self.replay(child.downgrade(), orig_child.downgrade(), search_root);
         }
-        if search_root.is_none() && children.is_empty() { self.completed.push(new_frame.clone()) }
         new_frame.borrow_mut().children = Some(children);
     }
 
-    /// A copy on fresh memory that searches under the copy of `search_root`.
-    fn fork(&self, search_root: &W<Frame>, run: Arc<Run>) -> Self {
+    /// A copy on fresh memory that searches the element of `head` under the copy of `search_root`.
+    fn fork(&self, search_root: &W<Frame>, head: DeBruijnIndex, run: Arc<Run>) -> Self {
         let mut prover = Self::new(self.decl.clone(), run);
         prover.leaves.clear();
         prover.replay(prover.root.downgrade(), self.root.downgrade(), Some(search_root));
+        let mut root = prover.search_root.clone();
+        let element = root.borrow().element(head);
+        root.borrow_mut().domain.push(element);
         prover
     }
 }

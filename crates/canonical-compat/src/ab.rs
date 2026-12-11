@@ -1,4 +1,4 @@
-use crate::ir::IRDecl;
+use crate::ir::{IRDecl, IRExpr};
 use std::fs::File;
 use std::io::BufReader;
 // use canonical_core::core::*;
@@ -45,7 +45,7 @@ pub fn ab_test<F: Fn(bool)>(n: usize, seed: Option<u64>, configure: F) {
             [false, true].map(|enabled| {
                 configure(enabled);
                 let mut prover = Prover::new(decl.downgrade(), RUN.clone());
-                let solved = prover.prove(false);
+                let solved = !prover.prove::<IRExpr>(1, false).is_empty();
                 (STEP_COUNT.load(Ordering::Relaxed), solved)
             })
         }));

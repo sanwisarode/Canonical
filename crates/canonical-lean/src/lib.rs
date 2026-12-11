@@ -1,14 +1,13 @@
 // https://github.com/leanprover/lean4/blob/master/src/include/lean/lean.h
 use std::ffi::{CStr, CString, c_char, c_void};
 use canonical_compat::ir::*;
-use canonical_core::core::*;
 use canonical_core::prover::*;
 use canonical_core::search::*;
 use canonical_core::stats::SearchInfo;
 use std::thread;
 use std::time::Duration;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc;
 use std::sync::{Mutex, Arc, Condvar};
 use std::sync::TryLockError;
 use once_cell::sync::Lazy;
@@ -392,17 +391,6 @@ pub extern "C" fn rule_to_string(rule: *const LeanRule) -> *const LeanStringObje
     to_lean_string(format!("{:?}", &to_ir_rule(rule)).as_str())
 }
 
-/// Starts `prover`, appending solutions to `terms` and sending on `sender` once complete.
-fn main(mut prover: Prover, sender: Sender<()>, terms: Arc<Mutex<Vec<IRExpr>>>) -> SearchInfo {
-    if prover.prove(false) {
-        let term = prover.get_term();
-        let bindings = term.base.borrow().gamma.linked.as_ref().unwrap().borrow().node.bindings.clone();
-        terms.lock().unwrap().push(IRExpr::from_lambda::<false>(term, bindings, false));
-    }
-    sender.send(()).unwrap();
-    prover.stats()
-}
-
 pub struct Lock {
     locked: Mutex<bool>,
     cvar: Condvar,
@@ -461,29 +449,28 @@ where
 
 /// `canonical` in Lean.
 #[no_mangle]
-pub unsafe extern "C" fn canonical(decl: *const LeanDecl, timeout: u64, _count: usize, ai: u8) -> *const LeanResult {
+pub unsafe extern "C" fn canonical(decl: *const LeanDecl, timeout: u64, count: usize, ai: u8) -> *const LeanResult {
     let instance = INSTANCE.lock().unwrap();
     to_lean_result(Some(instance), || {
         let ir_decl = to_ir_decl(decl);
         let (tx, rx) = mpsc::channel();
 
-        let arc : Arc<Mutex<Vec<IRExpr>>> = Arc::new(Mutex::new(Vec::new()));
-        let arc_clone = arc.clone();
         let (problem, tokens) = ir_decl.to_problem();
         if ai != 0 { canonical_core::ai::start(&tokens); }
-        let prover = Prover::new(problem.downgrade(), RUN.clone());
+        let mut prover = Prover::new(problem.downgrade(), RUN.clone());
 
         let start = SystemTime::now();
 
         let worker = thread::spawn(move || {
-            main(prover, tx, arc_clone)
+            let terms = prover.prove::<IRExpr>(count, false);
+            tx.send(()).unwrap();
+            (terms, prover.stats())
         });
 
         let _ = rx.recv_timeout(Duration::from_secs(timeout));
         RUN.flag.store(false, Ordering::Relaxed);
         match worker.join() {
-            Ok(result) => {
-                let v = arc.lock().unwrap();
+            Ok((v, result)) => {
                 let terms = to_lean_array(&v.iter().map(|x| to_lean_expr(x) as *const LeanObject).collect());
                 let time = SystemTime::now().duration_since(start).unwrap().as_secs_f32();
                 to_canonical_result(terms, result, time) as *const LeanObject
@@ -551,16 +538,7 @@ pub unsafe extern "C" fn get_refinement() -> *const LeanResult {
             None => panic!("No refine server running!"),
             Some(state) => {
                 let state = state.lock().unwrap_or_else(|e| e.into_inner());
-                let current = state.current.meta.downgrade();
-                let bindings = current.borrow().gamma.linked.as_ref().unwrap().borrow().node.bindings.clone();
-                to_lean_expr(
-                    &IRExpr::from_lambda::<false>(
-                        Term { base: current.clone(), 
-                            es: current.borrow().gamma.clone() },
-                        bindings,
-                        false
-                    )
-                ) as *const LeanObject
+                to_lean_expr(&IRExpr::from(&state.current)) as *const LeanObject
             }
         }
     }, || {})
