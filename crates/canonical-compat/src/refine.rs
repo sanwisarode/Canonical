@@ -173,6 +173,7 @@ fn refine(prover: &mut Prover, meta: W<Meta>, head: DeBruijnIndex) -> Option<W<F
         child.borrow_mut().compute_domain();
         prover.leaves.push(child.downgrade());
     }
+    if children.is_empty() { prover.completed.push(frame.clone()) }
     frame.borrow_mut().children = Some(children);
     Some(frame)
 }
@@ -186,6 +187,7 @@ async fn undo(State(state): State<Arc<Mutex<AppState>>>) -> Json<serde_json::Val
             let children = frame.borrow_mut().children.take().unwrap();
             current.leaves.retain(|leaf| !children.iter().any(|child| leaf.points_to(child)));
             current.leaves.push(frame.clone());
+            current.completed.retain(|f| *f != frame);
             let (_, assignment, constraints) = frame.borrow_mut().component.next.meta.borrow_mut().unassign();
             (frame, assignment, constraints, children)
         }).collect());
@@ -202,6 +204,7 @@ async fn redo(State(state): State<Arc<Mutex<AppState>>>) -> Json<serde_json::Val
             frame.borrow_mut().component.next.meta.borrow_mut().assign(assignment, constraints);
             current.leaves.retain(|leaf| *leaf != frame);
             current.leaves.extend(children.iter().map(S::downgrade));
+            if children.is_empty() { current.completed.push(frame.clone()) }
             frame.borrow_mut().children = Some(children);
             frame
         }).collect());

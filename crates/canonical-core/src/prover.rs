@@ -37,6 +37,8 @@ pub struct Prover {
     /// Cleared to stop the search, from outside or by a solution.
     pub run: Arc<Run>,
     pub leaves: Vec<W<Frame>>,
+    /// The assigned frames under `search_root` without children.
+    pub completed: Vec<W<Frame>>,
     decl: W<Decl>,
     _owned_linked: Vec<S<Linked>>
 }
@@ -101,6 +103,7 @@ impl Prover {
 
         Prover {
             leaves: vec![root.downgrade()],
+            completed: Vec::new(),
             search_root: root.downgrade(),
             root, run,
             meta, decl, _owned_linked: owned_linked
@@ -191,6 +194,7 @@ impl Prover {
             let (stats, ..) = frame.component.next.meta.borrow_mut().unassign();
             frame.stats.add_branch(&stats);
             frame.children = None;
+            self.completed.retain(|f| *f != parent);
             self.leaves.push(parent);
         }
     }
@@ -264,6 +268,7 @@ impl Prover {
             child.borrow_mut().compute_domain();
             self.leaves.push(child.downgrade());
         }
+        if children.is_empty() { self.completed.push(frame.clone()) }
         frame.borrow_mut().children = Some(children);
         true
     }
@@ -366,6 +371,7 @@ impl Prover {
         for (child, orig_child) in children.iter().zip(orig_children) {
             self.replay(child.downgrade(), orig_child.downgrade(), search_root);
         }
+        if search_root.is_none() && children.is_empty() { self.completed.push(new_frame.clone()) }
         new_frame.borrow_mut().children = Some(children);
     }
 

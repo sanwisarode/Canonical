@@ -32,7 +32,7 @@ impl MetaInfo {
         
         // stats consists of only non-rigid while search_stats contains both.
         let prob_non_rigid = div(self.current_stats.attempts as f64, self.future_stats.attempts as f64, 1.0, 100.0);
-        let steps_per_completion = div(self.current_stats.steps as f64, self.current_stats.completed_count as f64, 5.0, 100.0);
+        let steps_per_completion = div(self.current_stats.steps as f64, self.current_stats.completed_count as f64, 10.0, 100.0);
 
         let resolved_rate = div(self.current_stats.failures as f64, self.current_stats.attempts as f64, 1.0, 100.0);
         let intractability = 1.0 / resolved_rate.max(1e-3);
